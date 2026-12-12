@@ -12,6 +12,27 @@
  */
 
 // ==================== HARDWARE PINS ====================
+// Target two-fermenter wiring. The legacy firmware below still uses its own pins.
+namespace PanelHardwareConfig {
+  constexpr int TEMP_F1_PIN = 2;
+  constexpr int TEMP_F2_PIN = 1;
+  constexpr int I2C_SCL_PIN = 4;
+  constexpr int I2C_SDA_PIN = 5;
+  constexpr int OUTPUT_ENABLE_PIN = 6;
+  constexpr int OLED_F2_RESET_PIN = 7;
+  constexpr int MIRROR_SCL_PIN = 8;
+  constexpr int MIRROR_SDA_PIN = 9;
+  constexpr int OLED_F2_CS_PIN = 10;
+  constexpr int OLED_F2_MOSI_PIN = 11;
+  constexpr int OLED_F2_SCK_PIN = 12;
+  constexpr int OLED_F2_DC_PIN = 13;
+  constexpr uint8_t PCF8574_ADDRESS = 0x20;
+  constexpr uint8_t ADS1115_ADDRESS = 0x48;
+  constexpr uint8_t PRESSURE_F1_CHANNEL = 0;
+  constexpr uint8_t PRESSURE_F2_CHANNEL = 1;
+  constexpr uint32_t WATCHDOG_TIMEOUT_SECONDS = 5;
+}
+
 namespace HardwareConfig {
   // Solenoid relay control
   constexpr int SOLENOID_PIN = 6;

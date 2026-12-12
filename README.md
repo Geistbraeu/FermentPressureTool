@@ -2,6 +2,8 @@
 
 # FermentPressureTool
 
+> The documentation below describes the legacy `esp32-s3-mini` environment. The new default `esp32-s3-panel` targets two fermenters; see [hardware.md](hardware.md) for wiring and setup, and [server-agent.md](server-agent.md) for MQTT. The new firmware has not yet been bench-tested.
+
 A device for monitoring and controlling the fermentation process with real-time pressure and temperature measurement.
 
 ## 📋 Project Overview

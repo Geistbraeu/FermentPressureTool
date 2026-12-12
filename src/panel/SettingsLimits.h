@@ -1,0 +1,26 @@
+#ifndef PANEL_SETTINGS_LIMITS_H
+#define PANEL_SETTINGS_LIMITS_H
+
+#include <stdint.h>
+
+namespace Panel {
+constexpr float MAX_TEMP_C = 30.0f;
+constexpr float MAX_PRESSURE_BAR = 1.72f;
+
+constexpr bool validPressure(float pressure, float hysteresis) {
+  return pressure >= 0.04f && pressure <= MAX_PRESSURE_BAR &&
+      hysteresis >= 0.005f && hysteresis <= 0.13f && hysteresis < pressure;
+}
+
+constexpr bool validTemperatureSettings(float temperature, float hysteresis,
+                                        uint32_t intervalMs) {
+  return temperature >= 0.0f && temperature <= MAX_TEMP_C &&
+      hysteresis >= 0.1f && hysteresis <= 5.0f &&
+      intervalMs >= 10000 && intervalMs <= 3600000;
+}
+
+constexpr bool safeHeaterTemperature(bool valid, float raw, float adjusted) {
+  return valid && raw < MAX_TEMP_C && adjusted < MAX_TEMP_C;
+}
+}
+#endif
