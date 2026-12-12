@@ -3,6 +3,8 @@
 #include "panel/SettingsLimits.h"
 
 static_assert(outputMask(0xff, 0, true) == 0xfe, "PCF outputs are active-low");
+static_assert(outputMask(0xff, 4, false) == 0xff, "Idle power relay must remain off");
+static_assert(outputMask(0xff, 4, true) == 0xef, "Power-cycle energizes relay P4");
 static_assert(outputMask(0xfe, 7, true) == 0x7e, "Channels preserve each other");
 static_assert(outputMask(0x7e, 0, false) == 0x7f, "Release preserves other channels");
 static_assert(Panel::validButtonSequence(1, 0), "First command is valid");

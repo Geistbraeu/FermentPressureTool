@@ -1,6 +1,7 @@
 #include "panel/PanelState.h"
 #include "panel/ProtocolRules.h"
 #include "config.h"
+#include "device/FermenterControl.h"
 #include "device/OledMirror.h"
 #include <ArduinoJson.h>
 #include <DNSServer.h>
@@ -22,9 +23,11 @@ WiFiClientSecure secureClient;
 PubSubClient mqtt;
 String deviceId;
 String bootId;
+String connectionId;
 String topicRoot;
 String adminPassword;
 String csrfToken;
+String powerCycleToken;
 String ssid;
 String wifiPassword;
 String mqttHost;
@@ -44,6 +47,7 @@ uint32_t lastTelemetry = 0;
 uint32_t lastFrameSequence = 0;
 bool framePublished = false;
 uint32_t lastButtonSequence = 0;
+uint32_t lastActionSequence = 0;
 uint32_t mqttConnectedAt = 0;
 
 String htmlEscape(String s) {
@@ -83,6 +87,7 @@ const char* powerCycleStatus(Panel::PowerCycleStatus status) {
     case Panel::PowerCycleStatus::InProgress: return "in_progress";
     case Panel::PowerCycleStatus::Completed: return "completed";
     case Panel::PowerCycleStatus::Busy: return "busy";
+    case Panel::PowerCycleStatus::Expired: return "expired";
     case Panel::PowerCycleStatus::OutputError: return "output_error";
   }
   return "unknown";
@@ -137,6 +142,18 @@ void publishButtonResult(const char* id, const char* status) {
   publishJson(topic("f1/button/result"), doc);
 }
 
+void publishActionResult(Panel::CommandKind kind, uint8_t channel,
+                         const char* id, const char* status) {
+  StaticJsonDocument<256> doc;
+  doc["v"] = 1;
+  doc["bootId"] = bootId;
+  doc["id"] = id;
+  doc["status"] = status;
+  const char* suffix = kind == Panel::CommandKind::RestartPower ? "f1/power/result"
+                       : channel ? "f2/valve/result" : "f1/valve/result";
+  publishJson(topic(suffix), doc);
+}
+
 void publishTelemetry() {
   Panel::Snapshot snapshot;
   Panel::readSnapshot(snapshot);
@@ -149,6 +166,7 @@ void publishTelemetry() {
     StaticJsonDocument<768> doc;
     doc["v"] = 1;
     doc["bootId"] = bootId;
+    doc["connectionId"] = connectionId;
     doc["uptimeMs"] = now;
     doc["controlFresh"] = controlFresh;
     doc["pressureValid"] = controlFresh && c.pressureValid;
@@ -162,6 +180,16 @@ void publishTelemetry() {
     if (c.temperatureAt) doc["temperatureAgeMs"] = now - c.temperatureAt;
     else doc["temperatureAgeMs"] = nullptr;
     if (controlFresh) doc["valveOpen"] = c.valveOpen; else doc["valveOpen"] = nullptr;
+    if (controlFresh && !snapshot.outputFault) {
+      const uint32_t elapsed = now - c.manualValveStartedAt;
+      const bool manual = FermenterControl::manualValveActive(c.manualValveOpen, now,
+                                                               c.manualValveStartedAt);
+      doc["valveMode"] = manual ? "manual_open" : "auto";
+      doc["valveManualRemainingMs"] = manual ? FermenterControl::MANUAL_VALVE_OPEN_MS - elapsed : 0;
+    } else {
+      doc["valveMode"] = nullptr;
+      doc["valveManualRemainingMs"] = nullptr;
+    }
     if (i == 1) {
       if (controlFresh) doc["heaterOn"] = c.heaterOn; else doc["heaterOn"] = nullptr;
     }
@@ -174,7 +202,7 @@ void publishTelemetry() {
       const bool currentFrame = controlFresh && snapshot.ferminatorPowerOn && mirror.ready &&
           (!snapshot.mirrorInvalidated ||
            static_cast<int32_t>(mirror.lastUpdateMs - snapshot.mirrorValidAfter) > 0);
-      if (controlFresh) doc["ferminatorPowerOn"] = snapshot.ferminatorPowerOn;
+      if (controlFresh && !snapshot.outputFault) doc["ferminatorPowerOn"] = snapshot.ferminatorPowerOn;
       else doc["ferminatorPowerOn"] = nullptr;
       doc["powerCycleStatus"] = powerCycleStatus(snapshot.powerCycle);
       doc["oledReady"] = currentFrame;
@@ -306,6 +334,44 @@ void handleButton(JsonObjectConst obj) {
   }
 }
 
+void handleAction(Panel::CommandKind kind, uint8_t channel, JsonObjectConst obj) {
+  const char* id = obj["id"] | "";
+  const char* action = obj["action"] | "";
+  const char* requestBootId = obj["bootId"] | "";
+  const char* requestConnectionId = obj["connectionId"] | "";
+  const bool validAction = kind == Panel::CommandKind::Valve
+      ? (!strcmp(action, "open") || !strcmp(action, "auto"))
+      : (!strcmp(action, "restart") && obj["confirm"].is<bool>() && obj["confirm"].as<bool>());
+  if (!id[0] || strlen(id) > 48 || strcmp(requestBootId, bootId.c_str()) != 0 ||
+      strcmp(requestConnectionId, connectionId.c_str()) != 0 || !validAction ||
+      !obj["v"].is<int>() || obj["v"].as<int>() != 1 ||
+      !obj["sequence"].is<uint32_t>() || !obj["observedUptimeMs"].is<uint32_t>() ||
+      !obj["ttlMs"].is<uint32_t>()) {
+    publishActionResult(kind, channel, id, "invalid");
+    return;
+  }
+  Panel::Command command{};
+  command.kind = kind;
+  command.channel = channel;
+  command.button = !strcmp(action, "open") ? 1 : 0;
+  command.buttonSequence = obj["sequence"].as<uint32_t>();
+  command.observedUptimeMs = obj["observedUptimeMs"].as<uint32_t>();
+  command.ttlMs = obj["ttlMs"].as<uint32_t>();
+  command.enqueuedAt = millis();
+  strlcpy(command.id, id, sizeof(command.id));
+  if (!Panel::validButtonSequence(command.buttonSequence, lastActionSequence)) {
+    publishActionResult(kind, channel, id, "duplicate_or_stale");
+    return;
+  }
+  lastActionSequence = command.buttonSequence;
+  if (!Panel::validButtonWindow(command.enqueuedAt, command.observedUptimeMs,
+                                command.ttlMs, mqttConnectedAt)) {
+    publishActionResult(kind, channel, id, "expired");
+  } else if (xQueueSend(Panel::commands, &command, 0) != pdTRUE) {
+    publishActionResult(kind, channel, id, "busy");
+  }
+}
+
 void mqttMessage(char* name, byte* payload, unsigned int length) {
   if (length > 1024) {
     Serial.println("[MQTT] Rejected oversized command");
@@ -321,6 +387,9 @@ void mqttMessage(char* name, byte* payload, unsigned int length) {
   if (topic("f1/desired") == name) handleDesired(0, obj);
   else if (topic("f2/desired") == name) handleDesired(1, obj);
   else if (topic("f1/button") == name) handleButton(obj);
+  else if (topic("f1/valve") == name) handleAction(Panel::CommandKind::Valve, 0, obj);
+  else if (topic("f2/valve") == name) handleAction(Panel::CommandKind::Valve, 1, obj);
+  else if (topic("f1/power") == name) handleAction(Panel::CommandKind::RestartPower, 0, obj);
 }
 
 void startAccessPoint() {
@@ -424,8 +493,14 @@ void root() {
   page += "<p>F2 " + input("off2", String(b.offsetVoltage, 4), "number") + " " +
           input("psi2", String(b.maxPsi, 2), "number") + " " + input("temp2", String(b.temperatureOffset, 2), "number") + "</p>";
   page += "<p><button>Save and restart</button></p></form>";
-  page += "<form method='post' action='/restart-ferminator'>" + input("csrf", csrfToken, "hidden") +
-          "<button>Power-cycle Ferminator</button></form>";
+  page += "<h2>Ferminator emergency restart</h2>"
+          "<p>Use only if Ferminator is unresponsive. Its settings are not restored after power loss; "
+          "restore them manually afterwards.</p>"
+          "<form method='post' action='/restart-ferminator'>" +
+          input("csrf", csrfToken, "hidden") + input("actionToken", powerCycleToken, "hidden") +
+          "<label><input type='checkbox' name='confirm' value='1' required>"
+          " I understand the settings must be restored manually</label><br>"
+          "<button>Power-cycle Ferminator for 5 seconds</button></form>";
   page.replace("type='number'", "type='number' step='any'");
   web.sendHeader("Cache-Control", "no-store");
   web.send(200, "text/html; charset=utf-8", page);
@@ -486,17 +561,38 @@ void save() {
     p.end();
   } else saved = false;
   if (!saved) { web.send(500, "text/plain", "Settings save failed; some values may have changed"); return; }
-  web.send(200, "text/plain", "Saved; restarting");
-  digitalWrite(PanelHardwareConfig::OUTPUT_ENABLE_PIN, LOW);
-  delay(300);
-  ESP.restart();
+  Panel::Snapshot snapshot;
+  Panel::readSnapshot(snapshot);
+  if (!snapshot.updatedAt || millis() - snapshot.updatedAt > 3000) {
+    web.send(503, "text/plain", "Settings saved, but control is unavailable; restart the panel manually");
+    return;
+  }
+  Panel::Command command{};
+  command.kind = Panel::CommandKind::RestartPanel;
+  if (xQueueSend(Panel::commands, &command, 0) != pdTRUE) {
+    web.send(503, "text/plain", "Settings saved, but restart could not be scheduled");
+    return;
+  }
+  web.send(200, "text/plain", "Saved; restarting after any active Ferminator power cycle");
 }
 
 void restartFerminator() {
   if (!authorized()) return;
   if (!csrfValid()) { web.send(403, "text/plain", "Invalid request token"); return; }
+  if (web.arg("confirm") != "1" || web.arg("actionToken") != powerCycleToken) {
+    web.send(400, "text/plain", "Confirmation required; reload the page before trying again");
+    return;
+  }
+  powerCycleToken = randomHex(16);
+  Panel::Snapshot snapshot;
+  Panel::readSnapshot(snapshot);
+  if (!snapshot.updatedAt || millis() - snapshot.updatedAt > 3000 || snapshot.outputFault) {
+    web.send(503, "text/plain", "Control outputs unavailable; Ferminator restart not scheduled");
+    return;
+  }
   Panel::Command command{};
   command.kind = Panel::CommandKind::RestartPower;
+  command.enqueuedAt = millis();
   if (xQueueSend(Panel::commands, &command, 0) != pdTRUE) {
     web.send(503, "text/plain", "Control queue busy");
     return;
@@ -515,7 +611,7 @@ void status() {
   doc["mqttConnected"] = mqtt.connected();
   const bool controlFresh = snapshot.updatedAt && millis() - snapshot.updatedAt <= 3000;
   doc["controlFresh"] = controlFresh;
-  if (controlFresh) doc["ferminatorPowerOn"] = snapshot.ferminatorPowerOn;
+  if (controlFresh && !snapshot.outputFault) doc["ferminatorPowerOn"] = snapshot.ferminatorPowerOn;
   else doc["ferminatorPowerOn"] = nullptr;
   doc["powerCycleStatus"] = powerCycleStatus(snapshot.powerCycle);
   doc["outputFault"] = snapshot.outputFault;
@@ -550,9 +646,13 @@ void connectMqtt() {
     return;
   }
   mqttConnectedAt = millis();
+  connectionId = randomHex(8);
   if (!mqtt.subscribe(topic("f1/desired").c_str(), 1) ||
       !mqtt.subscribe(topic("f2/desired").c_str(), 1) ||
       !mqtt.subscribe(topic("f1/button").c_str(), 1) ||
+      !mqtt.subscribe(topic("f1/valve").c_str(), 1) ||
+      !mqtt.subscribe(topic("f2/valve").c_str(), 1) ||
+      !mqtt.subscribe(topic("f1/power").c_str(), 1) ||
       !mqtt.publish(will.c_str(), "online", true)) {
     Serial.println("[MQTT] Subscribe or availability failed");
     mqtt.disconnect();
@@ -575,6 +675,7 @@ void startNetwork() {
   bootId = randomHex(8);
   topicRoot = "ferment/" + deviceId + "/";
   csrfToken = randomHex(16);
+  powerCycleToken = randomHex(16);
   loadNetwork();
   if (!networkReady) return;
   WiFi.mode(WIFI_AP_STA);
@@ -638,6 +739,8 @@ void networkLoop() {
   Result result{};
   while (xQueueReceive(results, &result, 0) == pdTRUE) {
     if (result.kind == CommandKind::Button) publishButtonResult(result.id, result.status);
+    else if (result.kind == CommandKind::Valve || result.kind == CommandKind::RestartPower)
+      publishActionResult(result.kind, result.channel, result.id, result.status);
     else publishReported(result.channel, result.revision, result.status, !strcmp(result.status, "applied"));
   }
   if (now - lastTelemetry >= 5000) {

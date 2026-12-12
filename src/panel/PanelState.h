@@ -36,10 +36,12 @@ struct Channel {
   bool temperatureValid = false;
   bool calibrationValid = true;
   bool valveOpen = false;
+  bool manualValveOpen = false;
+  uint32_t manualValveStartedAt = 0;
   bool heaterOn = false;
 };
 
-enum class PowerCycleStatus : uint8_t { Idle, InProgress, Completed, Busy, OutputError };
+enum class PowerCycleStatus : uint8_t { Idle, InProgress, Completed, Busy, Expired, OutputError };
 struct Snapshot {
   Channel channel[2];
   uint32_t updatedAt = 0;
@@ -51,7 +53,7 @@ struct Snapshot {
   PowerCycleStatus powerCycle = PowerCycleStatus::Idle;
 };
 
-enum class CommandKind : uint8_t { Setpoints, Button, RestartPower };
+enum class CommandKind : uint8_t { Setpoints, Button, Valve, RestartPower, RestartPanel };
 struct Command {
   CommandKind kind;
   uint8_t channel;
@@ -61,6 +63,7 @@ struct Command {
   char id[49];
   uint32_t observedUptimeMs;
   uint32_t ttlMs;
+  uint32_t enqueuedAt;
 };
 struct Result {
   CommandKind kind;

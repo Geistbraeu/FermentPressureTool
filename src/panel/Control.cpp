@@ -222,8 +222,7 @@ void controlTask(void*) {
     publishSnapshot(state);
     for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
   }
-  if (!outputs.set(kPower, true)) state.outputFault = true;
-  else state.ferminatorPowerOn = true;
+  state.ferminatorPowerOn = true;
 
   bool display1 = oled1.begin(SSD1306_SWITCHCAPVCC, 0x3c, true, false);
   bool display2 = oled2.begin();
@@ -246,10 +245,13 @@ void controlTask(void*) {
   bool buttonActive = false;
   bool buttonReleasedBefore = false;
   bool powerCycling = false;
+  bool panelRestartPending = false;
+  uint32_t panelRestartAt = 0;
   uint32_t powerOffAt = 0;
   uint32_t buttonAt = 0;
   uint32_t buttonReleasedAt = 0;
   Command activeButton{};
+  Command activePower{};
 
   for (;;) {
     uint32_t now = millis();
@@ -267,17 +269,20 @@ void controlTask(void*) {
       buttonReleasedBefore = true;
       buttonReleasedAt = now;
     }
-    if (powerCycling && now - powerOffAt >= 2000) {
-      state.ferminatorPowerOn = outputs.set(kPower, true);
-      if (!state.ferminatorPowerOn) state.outputFault = true;
-      state.powerCycle = state.ferminatorPowerOn ? PowerCycleStatus::Completed
-                                                : PowerCycleStatus::OutputError;
-      state.mirrorValidAfter = now;
+    if (powerCycling && FermenterControl::powerCycleElapsed(now, powerOffAt)) {
+      const bool released = outputs.set(kPower, false);
+      state.ferminatorPowerOn = released;
+      if (!released) state.outputFault = true;
+      state.powerCycle = released ? PowerCycleStatus::Completed
+                                  : PowerCycleStatus::OutputError;
+      state.mirrorValidAfter = millis();
       state.mirrorInvalidated = true;
       powerCycling = false;
+      if (activePower.id[0]) result(activePower, released ? "completed" : "output_error");
     }
 
     Command command{};
+    bool valveResultPending = false;
     if (xQueueReceive(commands, &command, 0) == pdTRUE) {
       if (command.kind == CommandKind::Setpoints) {
         Channel& channel = state.channel[command.channel < 2 ? command.channel : 0];
@@ -295,24 +300,48 @@ void controlTask(void*) {
           publishSnapshot(state);
           result(command, "applied");
         }
+      } else if (command.kind == CommandKind::Valve) {
+        if (millis() - command.observedUptimeMs > command.ttlMs) {
+          result(command, "expired");
+        } else if (!outputs.armed()) {
+          result(command, "output_error");
+        } else {
+          Channel& channel = state.channel[command.channel];
+          channel.manualValveOpen = command.button == 1;
+          channel.manualValveStartedAt = millis();
+          valveResultPending = true;
+        }
       } else if (command.kind == CommandKind::RestartPower) {
-        if (buttonActive || powerCycling || !outputs.armed()) {
-          state.powerCycle = outputs.armed() ? PowerCycleStatus::Busy
-                                             : PowerCycleStatus::OutputError;
+        if (!FermenterControl::fresh(true, millis(), command.enqueuedAt,
+                                     FermenterControl::FERMINATOR_POWER_REQUEST_MAX_AGE_MS) ||
+            (command.id[0] && millis() - command.observedUptimeMs > command.ttlMs)) {
+          if (!powerCycling) state.powerCycle = PowerCycleStatus::Expired;
+          if (command.id[0]) result(command, "expired");
+          Serial.println("[CTRL] Ferminator restart refused: request expired");
+        } else if (buttonActive || powerCycling || !outputs.armed()) {
+          if (!powerCycling) state.powerCycle = outputs.armed() ? PowerCycleStatus::Busy
+                                                                : PowerCycleStatus::OutputError;
+          if (command.id[0]) result(command, outputs.armed() ? "busy" : "output_error");
           Serial.println("[CTRL] Ferminator restart refused: busy or outputs unavailable");
-        } else if (!outputs.set(kPower, false)) {
+        } else if (!outputs.set(kPower, true)) {
           state.outputFault = true;
           state.powerCycle = PowerCycleStatus::OutputError;
+          if (command.id[0]) result(command, "output_error");
           Serial.println("[CTRL] Ferminator restart failed");
         } else {
           state.ferminatorPowerOn = false;
           state.powerCycle = PowerCycleStatus::InProgress;
           state.mirrorInvalidated = true;
           state.mirrorValidAfter = now;
-          powerOffAt = now;
+          powerOffAt = millis();
           powerCycling = true;
+          activePower = command;
+          if (command.id[0]) result(command, "started");
           Serial.println("[CTRL] Ferminator power cycle started");
         }
+      } else if (command.kind == CommandKind::RestartPanel) {
+        panelRestartPending = true;
+        panelRestartAt = millis();
       } else {
         if (command.button > 3) result(command, "invalid");
         else if (!command.ttlMs || command.ttlMs > 15000 ||
@@ -398,11 +427,13 @@ void controlTask(void*) {
     }
     for (uint8_t i = 0; i < 2; ++i) {
       Channel& c = state.channel[i];
+      c.manualValveOpen = FermenterControl::manualValveActive(
+          c.manualValveOpen, millis(), c.manualValveStartedAt);
       c.pressureValid = FermenterControl::fresh(c.pressureValid, now, c.pressureAt, SAMPLE_MAX_AGE_MS);
       c.temperatureValid = FermenterControl::fresh(c.temperatureValid, now, c.temperatureAt, SAMPLE_MAX_AGE_MS);
-      const bool desired = FermenterControl::pressureValve(
-          c.settings.enabled && c.calibrationValid, c.pressureValid, c.valveOpen, c.pressureBar,
-          c.settings.pressureBar, c.settings.pressureHysteresisBar);
+      const bool desired = FermenterControl::pressureValveWithManualOpen(
+          c.manualValveOpen, c.settings.enabled && c.calibrationValid, c.pressureValid,
+          c.valveOpen, c.pressureBar, c.settings.pressureBar, c.settings.pressureHysteresisBar);
       if (!outputs.set(i ? kValve2 : kValve1, desired)) state.outputFault = true;
       c.valveOpen = outputs.armed() && desired;
     }
@@ -429,7 +460,13 @@ void controlTask(void*) {
     if (!outputs.armed()) {
       state.outputFault = true;
       state.ferminatorPowerOn = false;
+      if (powerCycling) {
+        powerCycling = false;
+        state.powerCycle = PowerCycleStatus::OutputError;
+        if (activePower.id[0]) result(activePower, "output_error");
+      }
       state.channel[0].valveOpen = state.channel[1].valveOpen = false;
+      state.channel[0].manualValveOpen = state.channel[1].manualValveOpen = false;
       state.channel[1].heaterOn = false;
     }
     if (state.mirrorInvalidated && state.ferminatorPowerOn && !powerCycling) {
@@ -440,6 +477,12 @@ void controlTask(void*) {
     }
     state.updatedAt = millis();
     publishSnapshot(state);
+    if (valveResultPending) result(command, outputs.armed() ? "applied" : "output_error");
+    if (panelRestartPending && !powerCycling && millis() - panelRestartAt >= 300) {
+      outputs.disarm();
+      Serial.println("[CTRL] Restarting panel after settings update");
+      ESP.restart();
+    }
     if (!buttonActive && now - lastDisplay >= 1000) {
       drawDisplays(state, display1, display2);
       lastDisplay = now;
