@@ -4,7 +4,6 @@
 #include "device/OutputExpander.h"
 #include "device/OledMirror.h"
 #include <Adafruit_SH110X.h>
-#include <Adafruit_SSD1306.h>
 #include <DallasTemperature.h>
 #include <OneWire.h>
 #include <Preferences.h>
@@ -30,7 +29,7 @@ constexpr uint32_t kSettingsMagic = 0x46455231;
 OneWire wire1(PanelHardwareConfig::TEMP_F1_PIN);
 OneWire wire2(PanelHardwareConfig::TEMP_F2_PIN);
 DallasTemperature temperatures[] = {DallasTemperature(&wire1), DallasTemperature(&wire2)};
-Adafruit_SSD1306 oled1(128, 64, &Wire, -1, 100000, 100000);
+Adafruit_SH1107 oled1(128, 128, &Wire, -1, 100000, 100000);
 Adafruit_SH1107 oled2(128, 128, PanelHardwareConfig::OLED_F2_MOSI_PIN,
                       PanelHardwareConfig::OLED_F2_SCK_PIN,
                       PanelHardwareConfig::OLED_F2_DC_PIN,
@@ -161,41 +160,49 @@ void result(const Panel::Command& command, const char* status) {
     Serial.println("[CTRL] Result queue full; confirmation lost");
 }
 
+void drawDisplay(Adafruit_SH1107& oled, const Panel::Snapshot& snapshot, uint8_t channel) {
+  const auto& c = snapshot.channel[channel];
+  oled.clearDisplay();
+  oled.setTextColor(SH110X_WHITE);
+  oled.setTextSize(1);
+  oled.setCursor(0, 0);
+  oled.print(channel ? "Fermenter 2" : "Fermenter 1");
+  if (channel && c.heaterOn) {
+    oled.setCursor(102, 0);
+    oled.print("HEAT");
+  }
+  oled.setCursor(0, 16);
+  oled.print("Pressure");
+  oled.setTextSize(2);
+  oled.setCursor(0, 26);
+  if (c.pressureValid) oled.print(c.pressureBar, 2); else oled.print("--");
+  oled.print(" bar");
+  oled.setTextSize(1);
+  oled.setCursor(0, 51);
+  oled.print("Temperature");
+  oled.setTextSize(2);
+  oled.setCursor(0, 61);
+  if (c.temperatureValid) oled.print(c.temperatureC, 1); else oled.print("--");
+  oled.print(" C");
+  oled.setTextSize(1);
+  if (channel) {
+    oled.setCursor(0, 84);
+    oled.print("Target: ");
+    if (c.settings.enabled) oled.print(c.settings.temperatureC, 1); else oled.print("--");
+    oled.print(" C");
+  }
+  oled.setCursor(0, 100);
+  oled.print("Valve: "); oled.print(c.valveOpen ? "OPEN" : "OFF");
+  if (snapshot.outputFault) {
+    oled.setCursor(0, 116);
+    oled.print("OUTPUT FAULT");
+  }
+  oled.display();
+}
+
 void drawDisplays(const Panel::Snapshot& snapshot, bool firstReady, bool secondReady) {
-  if (firstReady) {
-    const auto& c = snapshot.channel[0];
-    oled1.clearDisplay();
-    oled1.setTextColor(SSD1306_WHITE);
-    oled1.setTextSize(1);
-    oled1.setCursor(0, 0);
-    oled1.println("FERMINATOR");
-    oled1.print("P: "); if (c.pressureValid) oled1.print(c.pressureBar, 2); else oled1.print("--");
-    oled1.println(" bar");
-    oled1.print("T: "); if (c.temperatureValid) oled1.print(c.temperatureC, 1); else oled1.print("--");
-    oled1.println(" C");
-    oled1.print("Valve: "); oled1.println(c.valveOpen ? "OPEN" : "OFF");
-    if (snapshot.outputFault) oled1.println("OUTPUT FAULT");
-    oled1.display();
-  }
-  if (secondReady) {
-    const auto& c = snapshot.channel[1];
-    oled2.clearDisplay();
-    oled2.setTextColor(SH110X_WHITE);
-    oled2.setTextSize(1);
-    oled2.setCursor(0, 0);
-    oled2.println("FERMENTER 2");
-    oled2.println();
-    oled2.print("Pressure: "); if (c.pressureValid) oled2.print(c.pressureBar, 2); else oled2.print("--");
-    oled2.println(" bar");
-    oled2.print("Temp: "); if (c.temperatureValid) oled2.print(c.temperatureC, 1); else oled2.print("--");
-    oled2.println(" C");
-    oled2.print("Target: "); if (c.settings.enabled) oled2.print(c.settings.temperatureC, 1); else oled2.print("--");
-    oled2.println(" C");
-    oled2.print("Valve: "); oled2.println(c.valveOpen ? "OPEN" : "OFF");
-    oled2.print("Heater: "); oled2.println(c.heaterOn ? "ON" : "OFF");
-    if (snapshot.outputFault) oled2.println("OUTPUT FAULT");
-    oled2.display();
-  }
+  if (firstReady) drawDisplay(oled1, snapshot, 0);
+  if (secondReady) drawDisplay(oled2, snapshot, 1);
 }
 }
 
@@ -224,7 +231,7 @@ void controlTask(void*) {
   }
   state.ferminatorPowerOn = true;
 
-  bool display1 = oled1.begin(SSD1306_SWITCHCAPVCC, 0x3c, true, false);
+  bool display1 = oled1.begin(0x3c, false);
   bool display2 = oled2.begin();
   if (!display1) Serial.println("[OLED] I2C display unavailable");
   if (!display2) Serial.println("[OLED] SPI display initialization failed");
