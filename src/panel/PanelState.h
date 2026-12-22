@@ -44,6 +44,9 @@ struct Channel {
 enum class PowerCycleStatus : uint8_t { Idle, InProgress, Completed, Busy, Expired, OutputError };
 struct Snapshot {
   Channel channel[2];
+  uint8_t displayBrightness[2] = {
+      DEFAULT_DISPLAY_BRIGHTNESS, DEFAULT_DISPLAY_BRIGHTNESS};
+  bool displayEnabled[2] = {true, true};
   uint32_t updatedAt = 0;
   uint32_t mirrorValidAfter = 0;
   bool outputFault = false;
@@ -53,11 +56,16 @@ struct Snapshot {
   PowerCycleStatus powerCycle = PowerCycleStatus::Idle;
 };
 
-enum class CommandKind : uint8_t { Setpoints, Button, Valve, RestartPower, RestartPanel };
+enum class CommandKind : uint8_t {
+  Setpoints, Button, Valve, RestartPower, RestartPanel, DisplaySettings
+};
 struct Command {
   CommandKind kind;
   uint8_t channel;
   Settings settings;
+  uint8_t displayMask;
+  uint8_t displayBrightness[2];
+  bool displayEnabled[2];
   uint32_t buttonSequence;
   uint8_t button;
   char id[49];

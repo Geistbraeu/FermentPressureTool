@@ -48,6 +48,7 @@ uint32_t lastFrameSequence = 0;
 bool framePublished = false;
 uint32_t lastButtonSequence = 0;
 uint32_t lastActionSequence = 0;
+uint32_t lastDisplaySequence[2] = {0, 0};
 uint32_t mqttConnectedAt = 0;
 
 String htmlEscape(String s) {
@@ -150,7 +151,9 @@ void publishActionResult(Panel::CommandKind kind, uint8_t channel,
   doc["id"] = id;
   doc["status"] = status;
   const char* suffix = kind == Panel::CommandKind::RestartPower ? "f1/power/result"
-                       : channel ? "f2/valve/result" : "f1/valve/result";
+                       : kind == Panel::CommandKind::DisplaySettings
+                           ? (channel ? "f2/display/result" : "f1/display/result")
+                           : channel ? "f2/valve/result" : "f1/valve/result";
   publishJson(topic(suffix), doc);
 }
 
@@ -198,6 +201,8 @@ void publishTelemetry() {
     doc["calibrationValid"] = c.calibrationValid;
     doc["enabled"] = c.settings.enabled;
     doc["revision"] = c.settings.revision;
+    doc["displayBrightness"] = snapshot.displayBrightness[i];
+    doc["displayEnabled"] = snapshot.displayEnabled[i];
     if (i == 0) {
       const bool currentFrame = controlFresh && snapshot.ferminatorPowerOn && mirror.ready &&
           (!snapshot.mirrorInvalidated ||
@@ -372,6 +377,54 @@ void handleAction(Panel::CommandKind kind, uint8_t channel, JsonObjectConst obj)
   }
 }
 
+void handleDisplay(uint8_t channel, JsonObjectConst obj) {
+  const char* id = obj["id"] | "";
+  const char* requestBootId = obj["bootId"] | "";
+  const char* requestConnectionId = obj["connectionId"] | "";
+  if (channel >= 2 || !id[0] || strlen(id) > 48 ||
+      strcmp(requestBootId, bootId.c_str()) != 0 ||
+      strcmp(requestConnectionId, connectionId.c_str()) != 0 ||
+      !obj["v"].is<int>() || obj["v"].as<int>() != 1 ||
+      !obj["sequence"].is<uint32_t>() ||
+      !obj["observedUptimeMs"].is<uint32_t>() ||
+      !obj["ttlMs"].is<uint32_t>() ||
+      !obj["brightness"].is<uint32_t>() ||
+      !obj["enabled"].is<bool>()) {
+    publishActionResult(Panel::CommandKind::DisplaySettings, channel, id, "invalid");
+    return;
+  }
+
+  const uint32_t brightness = obj["brightness"].as<uint32_t>();
+  if (!Panel::validDisplayBrightness(brightness)) {
+    publishActionResult(Panel::CommandKind::DisplaySettings, channel, id, "invalid");
+    return;
+  }
+
+  Panel::Command command{};
+  command.kind = Panel::CommandKind::DisplaySettings;
+  command.channel = channel;
+  command.displayMask = static_cast<uint8_t>(1u << channel);
+  command.displayBrightness[channel] = static_cast<uint8_t>(brightness);
+  command.displayEnabled[channel] = obj["enabled"].as<bool>();
+  command.buttonSequence = obj["sequence"].as<uint32_t>();
+  command.observedUptimeMs = obj["observedUptimeMs"].as<uint32_t>();
+  command.ttlMs = obj["ttlMs"].as<uint32_t>();
+  command.enqueuedAt = millis();
+  strlcpy(command.id, id, sizeof(command.id));
+
+  if (!Panel::validButtonSequence(command.buttonSequence, lastDisplaySequence[channel])) {
+    publishActionResult(command.kind, channel, id, "duplicate_or_stale");
+  } else {
+    lastDisplaySequence[channel] = command.buttonSequence;
+    if (!Panel::validButtonWindow(command.enqueuedAt, command.observedUptimeMs,
+                                  command.ttlMs, mqttConnectedAt)) {
+      publishActionResult(command.kind, channel, id, "expired");
+    } else if (xQueueSend(Panel::commands, &command, 0) != pdTRUE) {
+      publishActionResult(command.kind, channel, id, "busy");
+    }
+  }
+}
+
 void mqttMessage(char* name, byte* payload, unsigned int length) {
   if (length > 1024) {
     Serial.println("[MQTT] Rejected oversized command");
@@ -390,6 +443,8 @@ void mqttMessage(char* name, byte* payload, unsigned int length) {
   else if (topic("f1/valve") == name) handleAction(Panel::CommandKind::Valve, 0, obj);
   else if (topic("f2/valve") == name) handleAction(Panel::CommandKind::Valve, 1, obj);
   else if (topic("f1/power") == name) handleAction(Panel::CommandKind::RestartPower, 0, obj);
+  else if (topic("f1/display") == name) handleDisplay(0, obj);
+  else if (topic("f2/display") == name) handleDisplay(1, obj);
 }
 
 void startAccessPoint() {
@@ -465,6 +520,8 @@ String input(const char* name, const String& value, const char* type = "text") {
 void root() {
   if (!authorized()) return;
   Panel::Calibration a = getCalibration(0), b = getCalibration(1);
+  Panel::Snapshot snapshot;
+  Panel::readSnapshot(snapshot);
   String page = "<!doctype html><meta name='viewport' content='width=device-width'>"
                 "<title>Ferment panel</title><h1>Ferment panel</h1><p>Device: ";
   page += htmlEscape(deviceId);
@@ -484,8 +541,6 @@ void root() {
   page += "<br>CA certificate PEM<br><textarea name='ca' rows='6' cols='40'>" +
           htmlEscape(caCertificate) + "</textarea>";
   page += "<h2>Sensor calibration</h2><p>Voltage offset (V), full scale (PSI), temperature offset (C).</p>";
-  Panel::Snapshot snapshot;
-  Panel::readSnapshot(snapshot);
   if (!snapshot.channel[0].calibrationValid || !snapshot.channel[1].calibrationValid)
     page += "<p>Invalid stored calibration: affected control is disabled. Save corrected values.</p>";
   page += "<p>F1 " + input("off1", String(a.offsetVoltage, 4), "number") + " " +
@@ -493,6 +548,21 @@ void root() {
   page += "<p>F2 " + input("off2", String(b.offsetVoltage, 4), "number") + " " +
           input("psi2", String(b.maxPsi, 2), "number") + " " + input("temp2", String(b.temperatureOffset, 2), "number") + "</p>";
   page += "<p><button>Save and restart</button></p></form>";
+  page += "<h2>Displays</h2><form method='post' action='/display'>";
+  page += input("csrf", csrfToken, "hidden");
+  for (uint8_t i = 0; i < 2; ++i) {
+    const String displayNumber = String(i + 1);
+    const char* brightnessName = i ? "brightness2" : "brightness1";
+    const char* enabledName = i ? "enabled2" : "enabled1";
+    page += String("<p>Display ") + displayNumber + " brightness (1-255): " +
+        String("<input name='") + brightnessName +
+        "' type='number' min='1' max='255' value='" +
+        String(snapshot.displayBrightness[i]) + "'>" +
+        String("<label><input type='checkbox' name='") + enabledName + "' value='1'" +
+        (snapshot.displayEnabled[i] ? " checked" : "") + "> On</label></p>";
+  }
+  page += "<p><button>Apply display settings</button></p></form>"
+          "<p>Brightness is saved. Displays always turn on after a restart.</p>";
   page += "<h2>Ferminator emergency restart</h2>"
           "<p>Use only if Ferminator is unresponsive. Its settings are not restored after power loss; "
           "restore them manually afterwards.</p>"
@@ -513,6 +583,38 @@ bool parseFloat(const char* field, float& target) {
   char* end = nullptr;
   target = strtof(value.c_str(), &end);
   return end && *end == '\0' && isfinite(target);
+}
+
+bool parseDisplayBrightness(const char* field, uint8_t& target) {
+  if (!web.hasArg(field)) return false;
+  const String value = web.arg(field);
+  if (value.isEmpty()) return false;
+  char* end = nullptr;
+  const unsigned long parsed = strtoul(value.c_str(), &end, 10);
+  if (!end || *end != '\0' || parsed > UINT16_MAX ||
+      !Panel::validDisplayBrightness(static_cast<uint16_t>(parsed))) return false;
+  target = static_cast<uint8_t>(parsed);
+  return true;
+}
+
+void updateDisplays() {
+  if (!authorized()) return;
+  if (!csrfValid()) { web.send(403, "text/plain", "Invalid request token"); return; }
+  Panel::Command command{};
+  command.kind = Panel::CommandKind::DisplaySettings;
+  command.displayMask = 0x03;
+  if (!parseDisplayBrightness("brightness1", command.displayBrightness[0]) ||
+      !parseDisplayBrightness("brightness2", command.displayBrightness[1])) {
+    web.send(400, "text/plain", "Brightness must be between 1 and 255");
+    return;
+  }
+  command.displayEnabled[0] = web.hasArg("enabled1");
+  command.displayEnabled[1] = web.hasArg("enabled2");
+  if (xQueueSend(Panel::commands, &command, 0) != pdTRUE) {
+    web.send(503, "text/plain", "Control queue busy; display settings were not applied");
+    return;
+  }
+  web.send(202, "text/plain", "Display settings queued");
 }
 
 bool putString(Preferences& p, const char* key, const String& value) {
@@ -616,6 +718,10 @@ void status() {
   doc["powerCycleStatus"] = powerCycleStatus(snapshot.powerCycle);
   doc["outputFault"] = snapshot.outputFault;
   doc["adsFault"] = snapshot.adsFault;
+  doc["display1Brightness"] = snapshot.displayBrightness[0];
+  doc["display1Enabled"] = snapshot.displayEnabled[0];
+  doc["display2Brightness"] = snapshot.displayBrightness[1];
+  doc["display2Enabled"] = snapshot.displayEnabled[1];
   for (uint8_t i = 0; i < 2; ++i) {
     JsonObject c = doc.createNestedObject(i ? "f2" : "f1");
     addSettings(c, snapshot.channel[i].settings, i);
@@ -653,6 +759,8 @@ void connectMqtt() {
       !mqtt.subscribe(topic("f1/valve").c_str(), 1) ||
       !mqtt.subscribe(topic("f2/valve").c_str(), 1) ||
       !mqtt.subscribe(topic("f1/power").c_str(), 1) ||
+      !mqtt.subscribe(topic("f1/display").c_str(), 1) ||
+      !mqtt.subscribe(topic("f2/display").c_str(), 1) ||
       !mqtt.publish(will.c_str(), "online", true)) {
     Serial.println("[MQTT] Subscribe or availability failed");
     mqtt.disconnect();
@@ -685,6 +793,7 @@ void startNetwork() {
   web.on("/", HTTP_GET, root);
   web.on("/status", HTTP_GET, status);
   web.on("/save", HTTP_POST, save);
+  web.on("/display", HTTP_POST, updateDisplays);
   web.on("/restart-ferminator", HTTP_POST, restartFerminator);
   web.begin();
   if (!mqtt.setBufferSize(4096)) {
@@ -739,7 +848,8 @@ void networkLoop() {
   Result result{};
   while (xQueueReceive(results, &result, 0) == pdTRUE) {
     if (result.kind == CommandKind::Button) publishButtonResult(result.id, result.status);
-    else if (result.kind == CommandKind::Valve || result.kind == CommandKind::RestartPower)
+    else if (result.kind == CommandKind::Valve || result.kind == CommandKind::RestartPower ||
+             result.kind == CommandKind::DisplaySettings)
       publishActionResult(result.kind, result.channel, result.id, result.status);
     else publishReported(result.channel, result.revision, result.status, !strcmp(result.status, "applied"));
   }

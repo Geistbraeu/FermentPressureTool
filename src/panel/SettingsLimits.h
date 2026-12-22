@@ -6,6 +6,9 @@
 namespace Panel {
 constexpr float MAX_TEMP_C = 30.0f;
 constexpr float MAX_PRESSURE_BAR = 1.72f;
+constexpr uint8_t MIN_DISPLAY_BRIGHTNESS = 1;
+constexpr uint8_t MAX_DISPLAY_BRIGHTNESS = 255;
+constexpr uint8_t DEFAULT_DISPLAY_BRIGHTNESS = MAX_DISPLAY_BRIGHTNESS;
 
 constexpr bool validPressure(float pressure, float hysteresis) {
   return pressure >= 0.04f && pressure <= MAX_PRESSURE_BAR &&
@@ -17,6 +20,11 @@ constexpr bool validTemperatureSettings(float temperature, float hysteresis,
   return temperature >= 0.0f && temperature <= MAX_TEMP_C &&
       hysteresis >= 0.1f && hysteresis <= 5.0f &&
       intervalMs >= 10000 && intervalMs <= 3600000;
+}
+
+constexpr bool validDisplayBrightness(uint32_t brightness) {
+  return brightness >= MIN_DISPLAY_BRIGHTNESS &&
+      brightness <= MAX_DISPLAY_BRIGHTNESS;
 }
 
 constexpr bool safeHeaterTemperature(bool valid, float raw, float adjusted) {

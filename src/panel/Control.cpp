@@ -19,7 +19,6 @@ constexpr uint8_t kHeater = 7;
 constexpr uint32_t kButtonMs = 200;
 constexpr uint32_t kButtonGapMs = 200;
 constexpr float kPressurePsiToBar = 0.0689476f;
-
 struct StoredSettings {
   uint32_t magic;
   Panel::Settings settings;
@@ -72,6 +71,19 @@ void loadSettings(Panel::Snapshot& snapshot, Panel::Calibration (&cal)[2]) {
   Preferences prefs;
   bool firstSettingsPresent = false;
   if (prefs.begin("panelctrl", true)) {
+    uint8_t storedBrightness[2] = {
+        Panel::DEFAULT_DISPLAY_BRIGHTNESS, Panel::DEFAULT_DISPLAY_BRIGHTNESS};
+    if (prefs.getBytesLength("dispBright") == sizeof(storedBrightness) &&
+        prefs.getBytes("dispBright", storedBrightness, sizeof(storedBrightness)) ==
+            sizeof(storedBrightness)) {
+      for (uint8_t i = 0; i < 2; ++i) {
+        if (Panel::validDisplayBrightness(storedBrightness[i])) {
+          snapshot.displayBrightness[i] = storedBrightness[i];
+        } else {
+          Serial.printf("[NVS] Invalid OLED brightness for display %u; using default\n", i + 1);
+        }
+      }
+    }
     for (uint8_t i = 0; i < 2; ++i) {
       const char* settingKey = i ? "settings2" : "settings1";
       const char* calKey = i ? "cal2" : "cal1";
@@ -161,6 +173,7 @@ void result(const Panel::Command& command, const char* status) {
 }
 
 void drawDisplay(Adafruit_SH1107& oled, const Panel::Snapshot& snapshot, uint8_t channel) {
+  if (!snapshot.displayEnabled[channel]) return;
   const auto& c = snapshot.channel[channel];
   oled.clearDisplay();
   oled.setTextColor(SH110X_WHITE);
@@ -204,6 +217,17 @@ void drawDisplays(const Panel::Snapshot& snapshot, bool firstReady, bool secondR
   if (firstReady) drawDisplay(oled1, snapshot, 0);
   if (secondReady) drawDisplay(oled2, snapshot, 1);
 }
+
+void applyDisplaySettings(const Panel::Snapshot& snapshot, bool firstReady, bool secondReady) {
+  Adafruit_SH1107* displays[] = {&oled1, &oled2};
+  const bool ready[] = {firstReady, secondReady};
+  for (uint8_t i = 0; i < 2; ++i) {
+    if (!ready[i]) continue;
+    displays[i]->setContrast(snapshot.displayBrightness[i]);
+    displays[i]->oled_command(snapshot.displayEnabled[i] ? SH110X_DISPLAYON
+                                                         : SH110X_DISPLAYOFF);
+  }
+}
 }
 
 namespace Panel {
@@ -235,6 +259,7 @@ void controlTask(void*) {
   bool display2 = oled2.begin();
   if (!display1) Serial.println("[OLED] I2C display unavailable");
   if (!display2) Serial.println("[OLED] SPI display initialization failed");
+  applyDisplaySettings(state, display1, display2);
   for (auto& sensor : temperatures) {
     sensor.begin();
     sensor.setWaitForConversion(false);
@@ -291,7 +316,53 @@ void controlTask(void*) {
     Command command{};
     bool valveResultPending = false;
     if (xQueueReceive(commands, &command, 0) == pdTRUE) {
-      if (command.kind == CommandKind::Setpoints) {
+      if (command.kind == CommandKind::DisplaySettings) {
+        const uint8_t displayMask = command.displayMask;
+        bool valid = displayMask != 0 && (displayMask & ~0x03u) == 0;
+        uint8_t brightness[2] = {
+            state.displayBrightness[0], state.displayBrightness[1]};
+        bool enabled[2] = {state.displayEnabled[0], state.displayEnabled[1]};
+        for (uint8_t i = 0; i < 2; ++i) {
+          if (displayMask & (1u << i)) {
+            valid = valid && validDisplayBrightness(command.displayBrightness[i]);
+            brightness[i] = command.displayBrightness[i];
+            enabled[i] = command.displayEnabled[i];
+          }
+        }
+        if (!valid) {
+          Serial.println("[OLED] Rejected invalid display brightness");
+          if (command.id[0]) result(command, "invalid");
+        } else if (command.id[0] && millis() - command.enqueuedAt > command.ttlMs) {
+          result(command, "expired");
+        } else {
+          const bool brightnessChanged =
+              brightness[0] != state.displayBrightness[0] ||
+              brightness[1] != state.displayBrightness[1];
+          bool saved = true;
+          if (brightnessChanged) {
+            Preferences prefs;
+            if (!prefs.begin("panelctrl", false)) {
+              saved = false;
+            } else {
+              saved = prefs.putBytes("dispBright", brightness, sizeof(brightness)) ==
+                      sizeof(brightness);
+              prefs.end();
+            }
+          }
+          if (!saved) {
+            Serial.println("[NVS] Failed to save OLED brightness; display settings unchanged");
+            if (command.id[0]) result(command, "storage_error");
+          } else {
+            for (uint8_t i = 0; i < 2; ++i) {
+              state.displayBrightness[i] = brightness[i];
+              state.displayEnabled[i] = enabled[i];
+            }
+            applyDisplaySettings(state, display1, display2);
+            publishSnapshot(state);
+            if (command.id[0]) result(command, "applied");
+          }
+        }
+      } else if (command.kind == CommandKind::Setpoints) {
         Channel& channel = state.channel[command.channel < 2 ? command.channel : 0];
         if (buttonActive) result(command, "busy");
         else if (!validSettings(command.settings, command.channel)) result(command, "invalid");

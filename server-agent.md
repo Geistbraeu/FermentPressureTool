@@ -31,6 +31,8 @@
 | `f1/button/result` | устройство → сервер | Результат выполнения импульса с ID команды |
 | `f1/valve`, `f2/valve` | сервер → устройство | Ручное открытие или возврат клапана в автоматический режим; **не retained** |
 | `f1/valve/result`, `f2/valve/result` | устройство → сервер | Результат команды клапана с ID |
+| `f1/display`, `f2/display` | сервер → устройство | Яркость и включение соответствующего OLED; **не retained** |
+| `f1/display/result`, `f2/display/result` | устройство → сервер | Результат команды дисплея с ID |
 | `f1/power` | сервер → устройство | Явный аварийный перезапуск питания Ferminator; **не retained** |
 | `f1/power/result` | устройство → сервер | Начало, завершение или отказ перезапуска с ID |
 | `f1/oled` | устройство → сервер | Полный кадр SH1106 и метаданные одного снимка |
@@ -43,13 +45,20 @@
 {"v":1,"id":"unique-command-id","button":"temp_up","bootId":"boot-id-from-telemetry","sequence":1,"observedUptimeMs":123456,"ttlMs":10000}
 {"v":1,"id":"valve-command-id","action":"open","bootId":"boot-id-from-telemetry","connectionId":"connection-id-from-telemetry","sequence":1,"observedUptimeMs":123456,"ttlMs":10000}
 {"v":1,"id":"restart-command-id","action":"restart","confirm":true,"bootId":"boot-id-from-telemetry","connectionId":"connection-id-from-telemetry","sequence":2,"observedUptimeMs":123456,"ttlMs":10000}
+{"v":1,"id":"display-command-id","brightness":128,"enabled":true,"bootId":"boot-id-from-telemetry","connectionId":"connection-id-from-telemetry","sequence":1,"observedUptimeMs":123456,"ttlMs":10000}
 ```
+
+Команда публикуется в топик нужного экрана (`f1/display` или `f2/display`); `brightness` —
+целое число 1–255, `enabled` — обязательный boolean. Поля задают полное состояние одного
+экрана. Яркость сохраняется в NVS отдельно для каждого экрана, `enabled` — только до
+перезагрузки: при старте оба дисплея включаются. В телеметрии каждого ферментера поля
+`displayBrightness` и `displayEnabled` содержат текущее состояние экрана.
 
 `enabled` по умолчанию `true`, гистерезисы — 0,035 бар и 0,5 °C, интервал нагревателя — 10000 мс. Это **полная замена** настроек, а не частичное обновление: всегда отправляйте все поля, чтобы не восстановить значения по умолчанию. Ф1 отвергает `temperatureC`; для Ф2 оно обязательно. Допустимы давление 0,04–1,72 бар, гистерезис давления 0,005–0,13 бар и меньше уставки; Ф2 — температура 0–30 °C, гистерезис 0,1–5 °C, интервал 10000–3600000 мс. При 30 °C нагрев принудительно выключается независимо от интервала.
 
 Устройство сохраняет новую ревизию и настройки в NVS до подтверждения. `reported` содержит `v`, `bootId`, `requestedRevision`, `accepted`, `status`, текущие `revision`, `enabled`, `pressureBar`, `pressureHysteresisBar` и для Ф2 температурные поля. Статусы: `current`, `applied`, `invalid`, `stale`, `revision_conflict`, `calibration_error`, `storage_error`, `busy`. Успешный ответ retained, отказ — нет. Применённые уставки брать из `reported`, не из `desired`; показывать ожидание, отказ и расхождение ревизий. Сервер генерирует возрастающие ревизии для каждого ферментера и сохраняет их. Ревизия `0` означает, что контур ещё не настроен.
 
-Телеметрия отправляется примерно раз в 5 секунд и при подключении. Поля: `bootId`, `connectionId`, `uptimeMs`, `controlFresh`, `pressureValid`, `pressureBar`, `pressureAgeMs`, `temperatureValid`, `temperatureC`, `temperatureAgeMs`, `valveOpen`, `valveMode`, `valveManualRemainingMs`, `outputFault`, `adsFault`, `calibrationValid`, `enabled`, `revision`; у Ф2 дополнительно `heaterOn`, у Ф1 — `ferminatorPowerOn`, `powerCycleStatus`, `oledReady`, `oledRecovering`, `oledAgeMs`, `oledCaptureErrors`. Значения без валидного измерения — `null`; выходы при устаревшем состоянии задачи управления — тоже `null`. Возраст может быть `null` до первого измерения. Хранить момент получения и показывать данные устаревшими при потере связи.
+Телеметрия отправляется примерно раз в 5 секунд и при подключении. Поля: `bootId`, `connectionId`, `uptimeMs`, `controlFresh`, `pressureValid`, `pressureBar`, `pressureAgeMs`, `temperatureValid`, `temperatureC`, `temperatureAgeMs`, `valveOpen`, `valveMode`, `valveManualRemainingMs`, `outputFault`, `adsFault`, `calibrationValid`, `enabled`, `revision`, `displayBrightness`, `displayEnabled`; у Ф2 дополнительно `heaterOn`, у Ф1 — `ferminatorPowerOn`, `powerCycleStatus`, `oledReady`, `oledRecovering`, `oledAgeMs`, `oledCaptureErrors`. Значения без валидного измерения — `null`; выходы при устаревшем состоянии задачи управления — тоже `null`. Возраст может быть `null` до первого измерения. Хранить момент получения и показывать данные устаревшими при потере связи.
 
 `ferminatorPowerOn` — предполагаемое состояние НЗ-контакта, а не измеренное питание. При ошибке выходов поле равно `null`. `powerCycleStatus`: `idle`, `in_progress`, `completed`, `busy`, `expired`, `output_error`. Перезапуск длится 5 секунд; Ferminator не восстанавливает свои настройки после отключения питания, поэтому оператор должен восстановить их вручную. В портале требовать явное подтверждение с этим предупреждением. Автоматический перезапуск и автоматические повторы запрещены.
 
@@ -60,6 +69,17 @@
 Результат действия содержит `v`, `bootId`, `id`, `status`: для клапана — `applied`, `expired`, `invalid`, `duplicate_or_stale`, `busy`, `output_error`; для питания — `started`, затем `completed`, либо `expired`, `invalid`, `duplicate_or_stale`, `busy`, `output_error`. Успех подтверждает команду выходу, не фактическое движение клапана или напряжение. Результаты публикуются QoS 0: если ответ потерян, показывать «результат неизвестен», а не повторять команду. Если во время пятисекундного интервала произошёл сброс или ошибка, питание может вернуться раньше и финальный ответ может быть потерян.
 
 Для кнопок использовать `bootId` и `uptimeMs` из свежей телеметрии Ф1 **после текущего MQTT-подключения устройства**. `observedUptimeMs` — скопированный `uptimeMs`, `ttlMs` — 1–15000 мс; возрастающий `sequence` уникален в рамках `bootId`. При перезагрузке начинается новый `bootId` и последовательность. Устройство отвергает устаревшие, повторные, не соответствующие загрузке и относящиеся к предыдущему подключению команды. Отправлять без retain, не повторять автоматически и не накапливать offline. Результат содержит `v`, `bootId`, `id`, `status`: `completed`, `busy`, `expired`, `invalid`, `duplicate_or_stale`, `output_error`. `completed` подтверждает только завершение импульса, не реакцию Ferminator; потерянное подтверждение означает «результат неизвестен».
+
+Для команд дисплеев использовать `bootId`, `connectionId` и `uptimeMs` из свежей
+телеметрии соответствующего ферментера после текущего MQTT-подключения. `ttlMs` —
+1–15000 мс; `sequence` — отдельная строго возрастающая последовательность для каждого
+экрана в рамках `bootId`, отдельная от последовательностей кнопок, клапанов и питания.
+Сервер сериализует команды одного экрана, сохраняет его счётчик после перезапуска и
+публикует команды без retain. Не накапливать offline и не повторять автоматически.
+Результат `f1/display/result` или `f2/display/result` содержит `v`, `bootId`, `id`,
+`status`: `applied`, `expired`, `invalid`, `duplicate_or_stale`, `busy`, `storage_error`.
+При потере подтверждения считать результат неизвестным; фактическое состояние приходит
+в следующей телеметрии.
 
 `f1/oled` — JSON с `bootId`, `sequence`, `capturedUptimeMs`, `knownState`, `flags`, `startLine`, `displayOffset`, `encoding: "base64"` и `pixels`. После декодирования `pixels` — ровно 1024 байта видимой области 128×64 постранично; младший бит байта — верхний пиксель страницы. `flags`: биты 0–4 — дисплей включён, все точки включены, инверсия, переназначение сегментов, обратное сканирование COM. `knownState` — биты 0–6 известных настроек включения, сегментов, COM, start line, offset, инверсии и всех точек. Метаданные и пиксели одного сообщения атомарны. Показывать возраст и восстановление захвата; после power-cycle ждать кадр с новым временем, а не считать старый актуальным.
 

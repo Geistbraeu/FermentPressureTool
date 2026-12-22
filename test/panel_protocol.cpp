@@ -22,6 +22,10 @@ static_assert(!Panel::validPressure(0.04f, 0.04f), "Hysteresis cannot reach the 
 static_assert(Panel::validTemperatureSettings(30.0f, 0.5f, 10000), "Thirty is a valid target");
 static_assert(!Panel::validTemperatureSettings(30.01f, 0.5f, 10000), "Temperature is capped");
 static_assert(!Panel::validTemperatureSettings(20.0f, 0.5f, 9999), "Relay interval is bounded");
+static_assert(Panel::validDisplayBrightness(1), "Minimum display brightness is accepted");
+static_assert(Panel::validDisplayBrightness(255), "Maximum display brightness is accepted");
+static_assert(!Panel::validDisplayBrightness(0), "Display brightness cannot be zero");
+static_assert(!Panel::validDisplayBrightness(256), "Display brightness cannot exceed 255");
 static_assert(!Panel::safeHeaterTemperature(true, 30.0f, 20.0f),
               "Calibration cannot mask the raw temperature limit");
 static_assert(!Panel::safeHeaterTemperature(true, 20.0f, 30.0f),
