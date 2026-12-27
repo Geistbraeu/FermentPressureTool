@@ -25,6 +25,20 @@ constexpr uint8_t kPressureAdsChannels[] = {
 constexpr uint32_t kButtonMs = 200;
 constexpr uint32_t kButtonGapMs = 200;
 constexpr float kPressurePsiToBar = 0.0689476f;
+uint16_t adcDataRateSps = Panel::DEFAULT_ADS_RATE_SPS;
+
+uint16_t adsDataRateBits(uint16_t samplesPerSecond) {
+  switch (samplesPerSecond) {
+    case 16: return 0x0020u;
+    case 32: return 0x0040u;
+    case 64: return 0x0060u;
+    case 128: return 0x0080u;
+    case 250: return 0x00a0u;
+    case 475: return 0x00c0u;
+    case 860: return 0x00e0u;
+    default: return 0x0040u;
+  }
+}
 
 uint8_t pcfButtonChannel(uint8_t button) {
   switch (button) {
@@ -158,6 +172,13 @@ void loadSettings(Panel::Snapshot& snapshot, Panel::Calibration (&cal)[2]) {
   Preferences prefs;
   bool firstSettingsPresent = false;
   if (prefs.begin("panelctrl", true)) {
+    const uint16_t storedAdsRate =
+        prefs.getUShort("adsRate", Panel::DEFAULT_ADS_RATE_SPS);
+    if (Panel::validAdsRate(storedAdsRate)) adcDataRateSps = storedAdsRate;
+    else {
+      adcDataRateSps = Panel::DEFAULT_ADS_RATE_SPS;
+      Serial.println("[NVS] Invalid ADS1115 sample rate; using default");
+    }
     uint8_t storedBrightness[2] = {
         Panel::DEFAULT_DISPLAY_BRIGHTNESS, Panel::DEFAULT_DISPLAY_BRIGHTNESS};
     if (prefs.getBytesLength("dispBright") == sizeof(storedBrightness) &&
@@ -538,7 +559,8 @@ void controlTask(void*) {
     const bool previousAdsFault = state.adsFault;
     if (!adcPending) {
       const uint8_t adsChannel = kPressureAdsChannels[adcChannel];
-      const uint16_t config = static_cast<uint16_t>(0xc183u | (adsChannel << 12));
+      const uint16_t config = static_cast<uint16_t>(
+          0xc103u | (adsChannel << 12) | adsDataRateBits(adcDataRateSps));
       adcPending = writeRegister(1, config);
       adcStarted = now;
       if (!adcPending) {
@@ -549,11 +571,13 @@ void controlTask(void*) {
       uint16_t raw = 0;
       uint16_t config = 0;
       const uint8_t adsChannel = kPressureAdsChannels[adcChannel];
+      const uint16_t expectedConfig = static_cast<uint16_t>(
+          0x4103u | (adsChannel << 12) | adsDataRateBits(adcDataRateSps));
       const bool configOk = readRegister(1, config);
       if (configOk && !(config & 0x8000u) && now - adcStarted < 100) {
         vTaskDelay(pdMS_TO_TICKS(5));
       } else if (configOk && (config & 0x8000u) &&
-                 (config & 0x7fffu) == (0x4183u | (adsChannel << 12)) &&
+                 (config & 0x7fffu) == expectedConfig &&
                  readRegister(0, raw)) {
         adcPending = false;
         const float volts = static_cast<int16_t>(raw) * (6.144f / 32768.0f);

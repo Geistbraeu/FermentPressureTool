@@ -6,6 +6,7 @@
 namespace Panel {
 constexpr float MAX_TEMP_C = 30.0f;
 constexpr float MAX_PRESSURE_BAR = 1.72f;
+constexpr uint16_t DEFAULT_ADS_RATE_SPS = 32;
 constexpr uint8_t MIN_DISPLAY_BRIGHTNESS = 1;
 constexpr uint8_t MAX_DISPLAY_BRIGHTNESS = 255;
 constexpr uint8_t DEFAULT_DISPLAY_BRIGHTNESS = MAX_DISPLAY_BRIGHTNESS;
@@ -13,6 +14,13 @@ constexpr uint8_t DEFAULT_DISPLAY_BRIGHTNESS = MAX_DISPLAY_BRIGHTNESS;
 constexpr bool validPressure(float pressure, float hysteresis) {
   return pressure >= 0.04f && pressure <= MAX_PRESSURE_BAR &&
       hysteresis >= 0.005f && hysteresis <= 0.13f && hysteresis < pressure;
+}
+
+constexpr bool validAdsRate(uint16_t samplesPerSecond) {
+  return samplesPerSecond == 16 || samplesPerSecond == 32 ||
+      samplesPerSecond == 64 || samplesPerSecond == 128 ||
+      samplesPerSecond == 250 || samplesPerSecond == 475 ||
+      samplesPerSecond == 860;
 }
 
 constexpr bool validTemperatureSettings(float temperature, float hysteresis,

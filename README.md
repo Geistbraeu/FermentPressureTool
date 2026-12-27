@@ -8,6 +8,8 @@ The panel portal and `/status` show the device clock in UTC after an NTP respons
 If no response arrives within 30 seconds of connecting to Wi-Fi, an error is
 shown while synchronization continues. The clock keeps running after a successful
 sync even without a network connection, so its continued accuracy is not guaranteed.
+The `esp32-s3-panel` portal also configures each pressure sensor range, ADS1115
+sample rate (default 32 SPS), and Wi-Fi transmit power.
 
 A device for monitoring and controlling the fermentation process with real-time pressure and temperature measurement.
 

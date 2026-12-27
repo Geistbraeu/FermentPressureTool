@@ -7,6 +7,8 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'panel', 'Network.cpp'), 'utf8');
+const controlSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'panel', 'Control.cpp'), 'utf8');
+const limitsSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'panel', 'SettingsLimits.h'), 'utf8');
 
 function blockAfter(text, marker) {
   const start = text.indexOf(marker);
@@ -48,12 +50,12 @@ test('connection announcement and mDNS initialization happen once per ready tran
 });
 
 test('local portal is accessible without HTTP authentication, while writes retain CSRF checks', () => {
-  for (const name of ['root', 'status', 'save', 'saveCalibration', 'handleFirmwareUpdateUpload',
-    'handleFirmwareUpdateResult']) {
+  for (const name of ['root', 'status', 'save', 'saveCalibration', 'saveAdsRate',
+    'handleFirmwareUpdateUpload', 'handleFirmwareUpdateResult']) {
     const handler = blockAfter(source, `void ${name}()`);
     assert.doesNotMatch(handler, /authorized\(|web\.authenticate\(|requestAuthentication\(/);
   }
-  for (const name of ['save', 'saveCalibration', 'handleFirmwareUpdateUpload',
+  for (const name of ['save', 'saveCalibration', 'saveAdsRate', 'handleFirmwareUpdateUpload',
     'handleFirmwareUpdateResult']) {
     assert.match(blockAfter(source, `void ${name}()`), /csrfValid\(\)/);
   }
@@ -87,11 +89,41 @@ test('pressure sensor scales are independently selectable and saved with a resta
   assert.match(source, /web\.on\("\/calibration", HTTP_POST, saveCalibration\)/);
 });
 
-test('Wi-Fi transmit power is capped at 11 dBm after starting the access point', () => {
+test('ADS1115 sample rate is configurable, validated, stored and applied on restart', () => {
+  const root = blockAfter(source, 'void root()');
+  assert.match(root, /ADS1115 conversion rate/);
+  assert.match(root, /adsDataRateSelect\(adsRate\)/);
+  assert.match(blockAfter(source, 'String adsDataRateSelect('),
+    /const uint16_t rates\[\] = \{16, 32, 64, 128, 250, 475, 860\}/);
+  assert.match(limitsSource, /DEFAULT_ADS_RATE_SPS = 32/);
+  assert.match(blockAfter(source, 'uint16_t getAdsDataRateSps()'),
+    /DEFAULT_ADS_RATE_SPS/);
+
+  const saveAdsRate = blockAfter(source, 'void saveAdsRate()');
+  assert.match(saveAdsRate, /csrfValid\(\)/);
+  assert.match(saveAdsRate, /selectedAdsDataRate\(web\.arg\("adsRate"\)/);
+  assert.match(saveAdsRate, /prefs\.putUShort\("adsRate", rate\)/);
+  assert.match(saveAdsRate, /CommandKind::RestartPanel/);
+  assert.match(source, /web\.on\("\/ads-rate", HTTP_POST, saveAdsRate\)/);
+
+  assert.match(controlSource, /getUShort\("adsRate", Panel::DEFAULT_ADS_RATE_SPS\)/);
+  assert.match(controlSource, /0xc103u \| \(adsChannel << 12\) \| adsDataRateBits\(adcDataRateSps\)/);
+  assert.match(controlSource, /0x4103u \| \(adsChannel << 12\) \| adsDataRateBits\(adcDataRateSps\)/);
+});
+
+test('Wi-Fi transmit power choices are saved and applied after starting the access point', () => {
   const accessPoint = blockAfter(source, 'void startAccessPoint()');
   assert.ok(accessPoint.indexOf('WiFi.softAP(') < accessPoint.indexOf('WiFi.setTxPower('));
-  assert.match(accessPoint, /WiFi\.setTxPower\(WIFI_POWER_11dBm\)/);
-  assert.match(accessPoint, /Failed to set transmit power to 11 dBm/);
+  assert.match(accessPoint, /WiFi\.setTxPower\(configuredWifiTxPower\(\)\)/);
+  assert.match(accessPoint, /Failed to set transmit power to %u dBm/);
+  assert.match(blockAfter(source, 'wifi_power_t configuredWifiTxPower()'),
+    /WIFI_POWER_15dBm[\s\S]*WIFI_POWER_13dBm[\s\S]*WIFI_POWER_11dBm/);
+  assert.match(blockAfter(source, 'String wifiTxPowerSelect()'),
+    /const uint8_t levels\[\] = \{11, 13, 15\}/);
+  assert.match(blockAfter(source, 'void loadNetwork()'), /getUChar\("wifiPower", 11\)/);
+  const save = blockAfter(source, 'void save()');
+  assert.match(save, /web\.arg\("wifiPower"\)/);
+  assert.match(save, /putUChar\("wifiPower", newWifiTxPowerDbm\)/);
 });
 
 test('time status follows NTP callbacks and reports a timeout without blocking', () => {

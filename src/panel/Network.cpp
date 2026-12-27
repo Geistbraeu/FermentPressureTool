@@ -41,6 +41,7 @@ String caCertificate;
 String timeServer;
 uint16_t mqttPort = 1883;
 bool mqttTls = false;
+uint8_t wifiTxPowerDbm = 11;
 bool apActive = false;
 bool networkReady = false;
 bool mqttReady = false;
@@ -529,6 +530,16 @@ void mqttMessage(char* name, byte* payload, unsigned int length) {
   else if (topic("f2/display") == name) handleDisplay(0, obj);
 }
 
+bool validWifiTxPower(uint8_t powerDbm) {
+  return powerDbm == 11 || powerDbm == 13 || powerDbm == 15;
+}
+
+wifi_power_t configuredWifiTxPower() {
+  if (wifiTxPowerDbm == 15) return WIFI_POWER_15dBm;
+  if (wifiTxPowerDbm == 13) return WIFI_POWER_13dBm;
+  return WIFI_POWER_11dBm;
+}
+
 void startAccessPoint() {
   if (apActive) return;
   WiFi.mode(WIFI_AP_STA);
@@ -537,8 +548,8 @@ void startAccessPoint() {
     Serial.println("[WiFi] Setup access point failed");
     return;
   }
-  if (!WiFi.setTxPower(WIFI_POWER_11dBm))
-    Serial.println("[WiFi] Failed to set transmit power to 11 dBm");
+  if (!WiFi.setTxPower(configuredWifiTxPower()))
+    Serial.printf("[WiFi] Failed to set transmit power to %u dBm\n", wifiTxPowerDbm);
   apActive = true;
   if (!dns.start(53, "*", WiFi.softAPIP())) Serial.println("[WiFi] Captive DNS failed");
   Serial.printf("[WiFi] Setup AP %s; address %s\n", name.c_str(), WiFi.softAPIP().toString().c_str());
@@ -570,6 +581,9 @@ void loadNetwork() {
   mqttTls = p.getBool("mqttTls", false);
   caCertificate = p.getString("mqttCa", "");
   timeServer = p.getString("timeServer", "pool.ntp.org");
+  const uint8_t storedWifiTxPower = p.getUChar("wifiPower", 11);
+  if (validWifiTxPower(storedWifiTxPower)) wifiTxPowerDbm = storedWifiTxPower;
+  else Serial.println("[NVS] Invalid Wi-Fi transmit power; using 11 dBm");
   p.end();
   if (!configured && ssid.isEmpty()) {
     Preferences old;
@@ -597,8 +611,45 @@ Panel::Calibration getCalibration(uint8_t index) {
   return c;
 }
 
+uint16_t getAdsDataRateSps() {
+  Preferences prefs;
+  if (!prefs.begin("panelctrl", true)) {
+    Serial.println("[NVS] Cannot read ADS1115 sample rate");
+    return Panel::DEFAULT_ADS_RATE_SPS;
+  }
+  const uint16_t rate = prefs.getUShort("adsRate", Panel::DEFAULT_ADS_RATE_SPS);
+  prefs.end();
+  if (!Panel::validAdsRate(rate)) {
+    Serial.println("[NVS] Invalid ADS1115 sample rate; using default");
+    return Panel::DEFAULT_ADS_RATE_SPS;
+  }
+  return rate;
+}
+
 String input(const char* name, const String& value, const char* type = "text") {
   return String("<input name='") + name + "' type='" + type + "' value='" + htmlEscape(value) + "'>";
+}
+
+String wifiTxPowerSelect() {
+  String select = "<select name='wifiPower'>";
+  const uint8_t levels[] = {11, 13, 15};
+  for (const uint8_t level : levels) {
+    select += String("<option value='") + level + "'" +
+        (wifiTxPowerDbm == level ? " selected" : "") + ">" + level + " dBm</option>";
+  }
+  select += "</select>";
+  return select;
+}
+
+String adsDataRateSelect(uint16_t currentRate) {
+  String select = "<select name='adsRate'>";
+  const uint16_t rates[] = {16, 32, 64, 128, 250, 475, 860};
+  for (const uint16_t rate : rates) {
+    select += String("<option value='") + rate + "'" +
+        (currentRate == rate ? " selected" : "") + ">" + rate + " SPS</option>";
+  }
+  select += "</select>";
+  return select;
 }
 
 String pressureScaleSelect(const char* name, float currentScale) {
@@ -617,6 +668,7 @@ String pressureScaleSelect(const char* name, float currentScale) {
 
 void root() {
   const Panel::Calibration calibration[2] = {getCalibration(0), getCalibration(1)};
+  const uint16_t adsRate = getAdsDataRateSps();
   String page = "<!doctype html><meta name='viewport' content='width=device-width'>"
                 "<title>Ferment panel</title><h1>Ferment panel</h1><p>Device: ";
   page += htmlEscape(deviceId);
@@ -627,6 +679,7 @@ void root() {
   page += input("csrf", csrfToken, "hidden");
   page += "<h2>Wi-Fi</h2>SSID " + input("ssid", ssid);
   page += "<br>Password (empty = unchanged) " + input("wifiPass", "", "password");
+  page += "<br>Wi-Fi transmit power " + wifiTxPowerSelect();
   page += "<label><input type='checkbox' name='clearWifi'> Clear</label>";
   page += "<h2>MQTT</h2>Host " + input("host", mqttHost);
   page += "<br>Port " + input("port", String(mqttPort), "number");
@@ -644,6 +697,10 @@ void root() {
   page += "<p>F1 / Ferminator: " + pressureScaleSelect("f1Scale", calibration[0].maxPsi) +
           "<br>F2 / FermZilla: " + pressureScaleSelect("f2Scale", calibration[1].maxPsi) +
           "</p><p><button>Save sensor scales</button></p></form>"
+          "<h2>ADS1115 conversion rate</h2><form method='post' action='/ads-rate'>";
+  page += input("csrf", csrfToken, "hidden");
+  page += "<p>Sample rate: " + adsDataRateSelect(adsRate) +
+          "</p><p><button>Save ADS1115 rate</button></p></form>"
           "<h2>Live values</h2>"
           "<p>Wi-Fi: <span id='wifi-state'>Loading</span>; MQTT: <span id='mqtt-state'>Loading</span>; "
           "control: <span id='control-state'>Loading</span></p>"
@@ -794,6 +851,60 @@ bool selectedPressureScale(const String& value, float currentScale, float& scale
   return true;
 }
 
+bool selectedAdsDataRate(const String& value, uint16_t& rate) {
+  if (value == "16") rate = 16;
+  else if (value == "32") rate = 32;
+  else if (value == "64") rate = 64;
+  else if (value == "128") rate = 128;
+  else if (value == "250") rate = 250;
+  else if (value == "475") rate = 475;
+  else if (value == "860") rate = 860;
+  else return false;
+  return true;
+}
+
+void saveAdsRate() {
+  if (!csrfValid()) { web.send(403, "text/plain", "Invalid request token"); return; }
+
+  uint16_t rate = 0;
+  if (!selectedAdsDataRate(web.arg("adsRate"), rate) || !Panel::validAdsRate(rate)) {
+    web.send(400, "text/plain", "Invalid ADS1115 sample rate");
+    return;
+  }
+  if (rate == getAdsDataRateSps()) {
+    web.send(200, "text/plain", "ADS1115 sample rate unchanged");
+    return;
+  }
+
+  Panel::Snapshot snapshot;
+  Panel::readSnapshot(snapshot);
+  if (!snapshot.updatedAt || millis() - snapshot.updatedAt > 3000) {
+    web.send(503, "text/plain", "Control is unavailable; ADS1115 rate was not saved");
+    return;
+  }
+
+  Preferences prefs;
+  if (!prefs.begin("panelctrl", false)) {
+    web.send(500, "text/plain", "Cannot open sensor settings storage");
+    return;
+  }
+  const bool saved = prefs.putUShort("adsRate", rate) == sizeof(rate);
+  prefs.end();
+  if (!saved) {
+    web.send(500, "text/plain", "ADS1115 sample rate save failed");
+    return;
+  }
+
+  Panel::Command command{};
+  command.kind = Panel::CommandKind::RestartPanel;
+  if (xQueueSend(Panel::commands, &command, 0) != pdTRUE) {
+    web.send(503, "text/plain",
+             "ADS1115 rate saved, but restart could not be scheduled; restart the panel manually");
+    return;
+  }
+  web.send(200, "text/plain", "ADS1115 rate saved; restarting to apply");
+}
+
 void saveCalibration() {
   if (!csrfValid()) { web.send(403, "text/plain", "Invalid request token"); return; }
 
@@ -921,6 +1032,11 @@ void save() {
   String newWifiPassword = web.arg("wifiPass");
   String newMqttPassword = web.arg("mqttPass");
   String ca = web.arg("ca"), ntp = web.arg("ntp"), port = web.arg("port");
+  const String wifiPower = web.arg("wifiPower");
+  uint8_t newWifiTxPowerDbm = 0;
+  if (wifiPower == "11") newWifiTxPowerDbm = 11;
+  else if (wifiPower == "13") newWifiTxPowerDbm = 13;
+  else if (wifiPower == "15") newWifiTxPowerDbm = 15;
   const bool tls = web.hasArg("tls");
   if (web.hasArg("clearWifi")) newWifiPassword = "";
   else if (newWifiPassword.isEmpty()) newWifiPassword = wifiPassword;
@@ -931,6 +1047,7 @@ void save() {
   bool valid = newSsid.length() <= 32 && newWifiPassword.length() <= 63 &&
       host.length() <= 128 && user.length() <= 128 && newMqttPassword.length() <= 128 &&
       ca.length() <= 4096 && ntp.length() > 0 && ntp.length() <= 128 &&
+      validWifiTxPower(newWifiTxPowerDbm) &&
       !port.isEmpty() && end && *end == '\0' && portNumber >= 1 && portNumber <= 65535 &&
       (!tls || !ca.isEmpty());
   if (!valid) { web.send(400, "text/plain", "Invalid settings"); return; }
@@ -941,9 +1058,11 @@ void save() {
       putString(p, "mqttHost", host) && p.putUShort("mqttPort", portNumber) > 0 &&
       putString(p, "mqttUser", user) && putString(p, "mqttPass", newMqttPassword) &&
       p.putBool("mqttTls", tls) > 0 && putString(p, "mqttCa", ca) &&
-      putString(p, "timeServer", ntp) && p.putBool("configured", true) > 0;
+      putString(p, "timeServer", ntp) && p.putUChar("wifiPower", newWifiTxPowerDbm) > 0 &&
+      p.putBool("configured", true) > 0;
   p.end();
   if (!saved) { web.send(500, "text/plain", "Settings save failed; some values may have changed"); return; }
+  wifiTxPowerDbm = newWifiTxPowerDbm;
   Panel::Snapshot snapshot;
   Panel::readSnapshot(snapshot);
   if (!snapshot.updatedAt || millis() - snapshot.updatedAt > 3000) {
@@ -1138,6 +1257,7 @@ void startNetwork() {
   web.on("/status", HTTP_GET, status);
   web.on("/save", HTTP_POST, save);
   web.on("/calibration", HTTP_POST, saveCalibration);
+  web.on("/ads-rate", HTTP_POST, saveAdsRate);
   web.on("/update", HTTP_POST, handleFirmwareUpdateResult, handleFirmwareUpdateUpload);
   web.begin();
   sntp_set_time_sync_notification_cb(timeSyncCallback);
