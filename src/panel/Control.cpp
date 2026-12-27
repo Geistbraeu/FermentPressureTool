@@ -12,6 +12,7 @@
 #include <WiFi.h>
 #include <esp_task_wdt.h>
 #include <math.h>
+#include <new>
 
 namespace {
 constexpr uint8_t kPower = PanelHardwareConfig::FERMINATOR_POWER_CHANNEL;
@@ -44,20 +45,27 @@ constexpr uint32_t kSettingsMagic = 0x46455231;
 OneWire wire1(PanelHardwareConfig::TEMP_F1_PIN);
 OneWire wire2(PanelHardwareConfig::TEMP_F2_PIN);
 DallasTemperature temperatures[] = {DallasTemperature(&wire1), DallasTemperature(&wire2)};
-Adafruit_SH1107 oled1(PanelDisplay::WIDTH, PanelDisplay::HEIGHT, &Wire, -1, 100000, 100000);
+Adafruit_SH1107 oled1(PanelDisplay::WIDTH, PanelDisplay::HEIGHT, &Wire, -1,
+                      PanelHardwareConfig::I2C_CLOCK_HZ, PanelHardwareConfig::I2C_CLOCK_HZ);
 Adafruit_SH1107 oled2(PanelDisplay::WIDTH, PanelDisplay::HEIGHT, PanelHardwareConfig::OLED_F1_MOSI_PIN,
                       PanelHardwareConfig::OLED_F1_SCK_PIN,
                       PanelHardwareConfig::OLED_F1_DC_PIN,
                       PanelHardwareConfig::OLED_F1_RESET_PIN,
                       PanelHardwareConfig::OLED_F1_CS_PIN);
 
+int32_t lastPcfWriteError = 0;
+bool pcfFaultLatched = false;
 bool writeMask(void*, uint8_t mask) {
   Wire.beginTransmission(PanelHardwareConfig::PCF8574_ADDRESS);
   if (Wire.write(mask) != 1) {
     Wire.endTransmission();
+    lastPcfWriteError = -1;
+    pcfFaultLatched = true;
     return false;
   }
-  return Wire.endTransmission() == 0;
+  lastPcfWriteError = Wire.endTransmission();
+  if (lastPcfWriteError != 0) pcfFaultLatched = true;
+  return lastPcfWriteError == 0;
 }
 void disableOutputs(void*) { digitalWrite(PanelHardwareConfig::OUTPUT_ENABLE_PIN, LOW); }
 bool enableOutputs(void*) {
@@ -81,6 +89,20 @@ bool readRegister(uint8_t reg, uint16_t& value) {
     return false;
   value = (static_cast<uint16_t>(Wire.read()) << 8) | static_cast<uint8_t>(Wire.read());
   return true;
+}
+
+bool probeI2cDisplay() {
+  Wire.beginTransmission(DisplayConfig::OLED_I2C_ADDRESS);
+  return Wire.endTransmission() == 0;
+}
+
+bool initializeI2cDisplay() {
+  // The library allocates a new I2C device on each begin; destroy the old one first.
+  oled1.~Adafruit_SH1107();
+  new (&oled1) Adafruit_SH1107(PanelDisplay::WIDTH, PanelDisplay::HEIGHT, &Wire, -1,
+                              PanelHardwareConfig::I2C_CLOCK_HZ,
+                              PanelHardwareConfig::I2C_CLOCK_HZ);
+  return oled1.begin(DisplayConfig::OLED_I2C_ADDRESS, false);
 }
 
 bool validTemperatureAddress(const uint8_t* address) {
@@ -238,7 +260,8 @@ void result(const Panel::Command& command, const char* status) {
 }
 
 String displayIpAddress() {
-  const String address = WiFi.status() == WL_CONNECTED
+  const String address = WiFi.status() == WL_CONNECTED &&
+                         WiFi.localIP() != IPAddress(0, 0, 0, 0)
       ? WiFi.localIP().toString()
       : WiFi.softAPIP().toString();
   return address == "0.0.0.0" ? "--" : address;
@@ -265,6 +288,28 @@ void applyDisplaySettings(const Panel::Snapshot& snapshot, bool firstReady, bool
                                                          : SH110X_DISPLAYOFF);
   }
 }
+
+void recordStartupFailure(Panel::Snapshot& state, Panel::ControlStartupStatus status,
+                          int32_t error) {
+  outputs.disarm();
+  state.outputFault = true;
+  state.pcfFault = pcfFaultLatched;
+  state.controlStartup = status;
+  state.controlStartupError = error;
+  Panel::publishSnapshot(state);
+  Serial.printf("[CTRL] Startup failed: %s (code %ld); outputs disabled\n",
+                Panel::controlStartupStatusName(status), static_cast<long>(error));
+}
+
+[[noreturn]] void haltControl(Panel::Snapshot& state, Panel::ControlStartupStatus status,
+                              int32_t error) {
+  recordStartupFailure(state, status, error);
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(10000));
+    Serial.printf("[CTRL] Startup failed: %s (code %ld); outputs disabled\n",
+                  Panel::controlStartupStatusName(status), static_cast<long>(error));
+  }
+}
 }
 
 namespace Panel {
@@ -275,28 +320,29 @@ void controlTask(void*) {
   const bool cabinetTemperatureAddressValid =
       loadCabinetTemperatureAddress(cabinetTemperatureAddress);
   loadSettings(state, calibration);
-  if (!Wire.begin(PanelHardwareConfig::I2C_SDA_PIN, PanelHardwareConfig::I2C_SCL_PIN)) {
-    Serial.println("[CTRL] I2C init failed");
-    outputs.disarm();
-    state.outputFault = true;
-    publishSnapshot(state);
-    for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
+  if (!Wire.begin(PanelHardwareConfig::I2C_SDA_PIN, PanelHardwareConfig::I2C_SCL_PIN,
+                  PanelHardwareConfig::I2C_CLOCK_HZ)) {
+    haltControl(state, ControlStartupStatus::I2cInitFailed, 0);
   }
   Wire.setTimeOut(50);
-  Wire.setClock(100000);
-  if (!outputs.initialize() || !outputs.arm() ||
-      esp_task_wdt_init(PanelHardwareConfig::WATCHDOG_TIMEOUT_SECONDS, true) != ESP_OK ||
-      esp_task_wdt_add(nullptr) != ESP_OK) {
-    Serial.println("[CTRL] Output or watchdog initialization failed");
-    outputs.disarm();
-    state.outputFault = true;
-    publishSnapshot(state);
-    for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
-  }
-  state.ferminatorPowerOn = true;
+  if (!outputs.initialize())
+    recordStartupFailure(state, ControlStartupStatus::ExpanderInitFailed, lastPcfWriteError);
+  else if (!outputs.arm())
+    recordStartupFailure(state, ControlStartupStatus::ExpanderArmFailed, lastPcfWriteError);
+  const esp_err_t watchdogInit =
+      esp_task_wdt_init(PanelHardwareConfig::WATCHDOG_TIMEOUT_SECONDS, true);
+  if (watchdogInit != ESP_OK)
+    haltControl(state, ControlStartupStatus::WatchdogInitFailed, watchdogInit);
+  const esp_err_t watchdogSubscribe = esp_task_wdt_add(nullptr);
+  if (watchdogSubscribe != ESP_OK)
+    haltControl(state, ControlStartupStatus::WatchdogSubscribeFailed, watchdogSubscribe);
+  if (outputs.armed()) state.controlStartup = ControlStartupStatus::Running;
+  state.ferminatorPowerOn = outputs.armed();
 
-  bool display1 = oled1.begin(0x3c, false);
+  bool display1 = probeI2cDisplay() && initializeI2cDisplay();
   bool display2 = oled2.begin();
+  state.displayI2cChecked = true;
+  state.displayI2cFault = !display1;
   if (!display1) Serial.println("[OLED] I2C display unavailable");
   if (!display2) Serial.println("[OLED] SPI display initialization failed");
   applyDisplaySettings(state, display1, display2);
@@ -311,7 +357,9 @@ void controlTask(void*) {
   bool cabinetTemperatureValid = false;
   uint32_t lastRediscover = millis();
   uint32_t lastDisplay = 0;
+  uint32_t lastDisplayCheck = millis();
   uint32_t lastOutputCheck = 0;
+  uint32_t lastStartupFaultLog = millis();
   uint32_t heaterChangedAt = millis();
   uint32_t adcStarted = 0;
   uint8_t adcChannel = 0;
@@ -333,6 +381,13 @@ void controlTask(void*) {
       Serial.println("[CTRL] Watchdog reset failed; outputs disabled");
       outputs.disarm();
       state.outputFault = true;
+    }
+    if (!outputs.armed() && state.controlStartup != ControlStartupStatus::Running &&
+        now - lastStartupFaultLog >= 10000) {
+      Serial.printf("[CTRL] Startup failed: %s (code %ld); outputs disabled\n",
+                    controlStartupStatusName(state.controlStartup),
+                    static_cast<long>(state.controlStartupError));
+      lastStartupFaultLog = now;
     }
 
     if (buttonActive && now - buttonAt >= kButtonMs) {
@@ -480,6 +535,7 @@ void controlTask(void*) {
       }
     }
 
+    const bool previousAdsFault = state.adsFault;
     if (!adcPending) {
       const uint8_t adsChannel = kPressureAdsChannels[adcChannel];
       const uint16_t config = static_cast<uint16_t>(0xc183u | (adsChannel << 12));
@@ -520,6 +576,9 @@ void controlTask(void*) {
         adcChannel ^= 1;
       }
     }
+    if (previousAdsFault != state.adsFault)
+      Serial.println(state.adsFault ? "[ADS] ADS1115 unavailable; pressure control disabled"
+                                   : "[ADS] ADS1115 communication restored");
 
     if (now - tempStarted >= 800) {
       for (uint8_t i = 0; i < 2; ++i) {
@@ -587,6 +646,7 @@ void controlTask(void*) {
       }
       lastOutputCheck = now;
     }
+    state.pcfFault = pcfFaultLatched;
     if (!outputs.armed()) {
       state.outputFault = true;
       state.ferminatorPowerOn = false;
@@ -604,6 +664,23 @@ void controlTask(void*) {
       OledMirror::getStatus(mirror);
       if (mirror.ready && static_cast<int32_t>(mirror.lastUpdateMs - state.mirrorValidAfter) > 0)
         state.mirrorInvalidated = false;
+    }
+    if (now - lastDisplayCheck >= 1000) {
+      const bool detected = probeI2cDisplay();
+      if (!detected && display1) {
+        display1 = false;
+        Serial.println("[OLED] I2C display unavailable");
+      } else if (detected && !display1) {
+        display1 = initializeI2cDisplay();
+        if (display1) {
+          applyDisplaySettings(state, true, false);
+          Serial.println("[OLED] I2C display restored");
+        } else {
+          Serial.println("[OLED] I2C display initialization failed");
+        }
+      }
+      state.displayI2cFault = !display1;
+      lastDisplayCheck = now;
     }
     state.updatedAt = millis();
     publishSnapshot(state);

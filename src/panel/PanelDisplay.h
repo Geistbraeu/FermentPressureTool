@@ -85,6 +85,21 @@ inline void draw(Adafruit_SH1107& oled, const Panel::Snapshot& snapshot, uint8_t
              c.settings.pressureBar, c.pressureValid, c.pressureBar, 2);
   oled.drawFastVLine(METRIC_COLUMN_WIDTH - 1, STATUS_ROW_HEIGHT,
                      HEIGHT - 2 * STATUS_ROW_HEIGHT, SH110X_WHITE);
+  const char* faults[3];
+  uint8_t faultCount = 0;
+  if (snapshot.outputFault)
+    faults[faultCount++] = snapshot.pcfFault ? "PCF ERROR" : "OUTPUT FAULT";
+  if (snapshot.adsFault) faults[faultCount++] = "ADS ERROR";
+  if (snapshot.displayI2cChecked && snapshot.displayI2cFault)
+    faults[faultCount++] = "I2C OLED ERROR";
+  if (faultCount) {
+    const char* message = faults[(millis() / 3000) % faultCount];
+    oled.fillRect(0, 96, WIDTH, 15, SH110X_WHITE);
+    oled.setTextSize(1);
+    oled.setTextColor(SH110X_BLACK);
+    drawCentered(oled, 32, 100, String(message));
+    oled.setTextColor(SH110X_WHITE);
+  }
   oled.drawFastHLine(0, HEIGHT - STATUS_ROW_HEIGHT, WIDTH, SH110X_WHITE);
   oled.setCursor(0, HEIGHT - STATUS_ROW_HEIGHT + 4);
   oled.print(ipAddress);

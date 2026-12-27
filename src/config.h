@@ -18,6 +18,7 @@ namespace PanelHardwareConfig {
   constexpr int TEMP_F2_PIN = 2;
   constexpr int I2C_SCL_PIN = 4;
   constexpr int I2C_SDA_PIN = 5;
+  constexpr uint32_t I2C_CLOCK_HZ = 50000;
   constexpr int OUTPUT_ENABLE_PIN = 6;
   constexpr int OLED_F1_RESET_PIN = 7;
   constexpr int MIRROR_SCL_PIN = 8;

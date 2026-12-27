@@ -42,6 +42,12 @@ struct Channel {
 };
 
 enum class PowerCycleStatus : uint8_t { Idle, InProgress, Completed, Busy, Expired, OutputError };
+enum class ControlStartupStatus : uint8_t {
+  Starting, I2cInitFailed, ExpanderInitFailed, ExpanderArmFailed,
+  WatchdogInitFailed, WatchdogSubscribeFailed, Running
+};
+const char* controlStartupStatusName(ControlStartupStatus status);
+
 struct Snapshot {
   Channel channel[2];
   uint8_t displayBrightness[2] = {
@@ -50,10 +56,15 @@ struct Snapshot {
   uint32_t updatedAt = 0;
   uint32_t mirrorValidAfter = 0;
   bool outputFault = false;
+  bool pcfFault = false;
   bool adsFault = true;
+  bool displayI2cChecked = false;
+  bool displayI2cFault = false;
   bool ferminatorPowerOn = false;
   bool mirrorInvalidated = false;
   PowerCycleStatus powerCycle = PowerCycleStatus::Idle;
+  ControlStartupStatus controlStartup = ControlStartupStatus::Starting;
+  int32_t controlStartupError = 0;
 };
 
 enum class CommandKind : uint8_t {

@@ -2,7 +2,7 @@
 This directory is intended for PlatformIO Test Runner and project tests.
 
 Web controls and OLED regression tests:
-  node --test test\oled_mirror.test.cjs test\ferminator_buttons.test.cjs
+  node --test test\oled_mirror.test.cjs test\ferminator_buttons.test.cjs test\panel_network.test.cjs test\panel_startup.test.cjs
 
 Standalone button-controller test (host C++ compiler, not the ESP32 toolchain):
   cl /EHsc /I test\stubs /I src test\ferminator_buttons.cpp src\device\FerminatorButtons.cpp /Fe:ferminator_buttons_test.exe

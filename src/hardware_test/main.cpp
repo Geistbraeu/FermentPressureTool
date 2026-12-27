@@ -25,7 +25,8 @@ uint32_t conversionStartedMs = 0;
 uint32_t lastTemperatureRequestMs = 0;
 uint32_t lastDisplayMs = 0;
 
-Adafruit_SH1107 oled1(PanelDisplay::WIDTH, PanelDisplay::HEIGHT, &Wire, -1, 50000, 50000);
+Adafruit_SH1107 oled1(PanelDisplay::WIDTH, PanelDisplay::HEIGHT, &Wire, -1,
+                      PanelHardwareConfig::I2C_CLOCK_HZ, PanelHardwareConfig::I2C_CLOCK_HZ);
 Adafruit_SH1107 oled2(PanelDisplay::WIDTH, PanelDisplay::HEIGHT,
                       PanelHardwareConfig::OLED_F1_MOSI_PIN,
                       PanelHardwareConfig::OLED_F1_SCK_PIN,
@@ -64,6 +65,7 @@ void loadCabinetAddress() {
 
 void drawDisplays() {
   Panel::Snapshot sample;
+  sample.adsFault = false;
   for (auto& channel : sample.channel) {
     channel.settings.enabled = true;
     channel.temperatureValid = true;
@@ -117,7 +119,7 @@ void setup() {
   temperatureSensors.begin();
   temperatureSensors.setWaitForConversion(false);
   if (Wire.begin(PanelHardwareConfig::I2C_SDA_PIN,
-                 PanelHardwareConfig::I2C_SCL_PIN, 50000)) {
+                 PanelHardwareConfig::I2C_SCL_PIN, PanelHardwareConfig::I2C_CLOCK_HZ)) {
     Wire.setTimeOut(50);
     display1Ready = oled1.begin(DisplayConfig::OLED_I2C_ADDRESS, false);
   } else {

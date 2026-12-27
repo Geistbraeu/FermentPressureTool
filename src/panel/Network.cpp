@@ -1,5 +1,6 @@
 #include "panel/PanelState.h"
 #include "panel/ProtocolRules.h"
+#include "build_info.h"
 #include "config.h"
 #include "device/FermenterControl.h"
 #include "device/OledMirror.h"
@@ -26,7 +27,7 @@ String deviceId;
 String bootId;
 String connectionId;
 String topicRoot;
-String adminPassword;
+String setupApPassword;
 String csrfToken;
 String ssid;
 String wifiPassword;
@@ -55,6 +56,25 @@ bool firmwareUpdateFinished = false;
 bool firmwareUpdateHasError = false;
 String firmwareUpdateErrorMessage;
 
+struct FaultReport {
+  bool controlFresh;
+  bool outputFault;
+  bool pcfFault;
+  bool adsFault;
+  bool displayI2cChecked;
+  bool displayI2cFault;
+  Panel::ControlStartupStatus startup;
+  int32_t startupError;
+};
+FaultReport lastFaultReport{};
+bool faultReportPublished = false;
+bool faultPublishFailed = false;
+uint32_t lastFaultAttempt = 0;
+
+bool stationConnected() {
+  return WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0);
+}
+
 String htmlEscape(String s) {
   s.replace("&", "&amp;");
   s.replace("<", "&lt;");
@@ -72,12 +92,6 @@ String randomHex(size_t bytes) {
     out += buffer;
   }
   return out;
-}
-
-bool authorized() {
-  if (web.authenticate("admin", adminPassword.c_str())) return true;
-  web.requestAuthentication();
-  return false;
 }
 
 bool csrfValid() {
@@ -110,6 +124,55 @@ bool publishJson(const String& name, const JsonDocument& doc, bool retained = fa
     return false;
   }
   return true;
+}
+
+void publishFaultsIfChanged() {
+  Panel::Snapshot snapshot;
+  Panel::readSnapshot(snapshot);
+  const uint32_t now = millis();
+  const FaultReport report{
+      snapshot.updatedAt && now - snapshot.updatedAt <= 3000,
+      snapshot.outputFault, snapshot.pcfFault, snapshot.adsFault,
+      snapshot.displayI2cChecked, snapshot.displayI2cFault,
+      snapshot.controlStartup, snapshot.controlStartupError};
+  if (faultReportPublished &&
+      report.controlFresh == lastFaultReport.controlFresh &&
+      report.outputFault == lastFaultReport.outputFault &&
+      report.pcfFault == lastFaultReport.pcfFault &&
+      report.adsFault == lastFaultReport.adsFault &&
+      report.displayI2cChecked == lastFaultReport.displayI2cChecked &&
+      report.displayI2cFault == lastFaultReport.displayI2cFault &&
+      report.startup == lastFaultReport.startup &&
+      report.startupError == lastFaultReport.startupError) return;
+  if (faultPublishFailed && now - lastFaultAttempt < 1000) return;
+  lastFaultAttempt = now;
+  StaticJsonDocument<768> doc;
+  doc["v"] = 1;
+  doc["bootId"] = bootId;
+  doc["connectionId"] = connectionId;
+  doc["uptimeMs"] = now;
+  doc["controlFresh"] = report.controlFresh;
+  doc["controlStartup"] = Panel::controlStartupStatusName(report.startup);
+  doc["controlStartupError"] = report.startupError;
+  if (report.controlFresh) {
+    doc["outputFault"] = report.outputFault;
+    doc["pcfFault"] = report.pcfFault;
+    doc["adsFault"] = report.adsFault;
+  } else {
+    doc["outputFault"] = nullptr;
+    doc["pcfFault"] = nullptr;
+    doc["adsFault"] = nullptr;
+  }
+  if (report.controlFresh && report.displayI2cChecked)
+    doc["displayI2cFault"] = report.displayI2cFault;
+  else doc["displayI2cFault"] = nullptr;
+  if (publishJson(topic("faults"), doc, true)) {
+    lastFaultReport = report;
+    faultReportPublished = true;
+    faultPublishFailed = false;
+  } else {
+    faultPublishFailed = true;
+  }
 }
 
 void addSettings(JsonObject obj, const Panel::Settings& s, uint8_t channel) {
@@ -170,7 +233,7 @@ void publishTelemetry() {
   const bool controlFresh = snapshot.updatedAt && now - snapshot.updatedAt <= 3000;
   for (uint8_t i = 0; i < 2; ++i) {
     const Panel::Channel& c = snapshot.channel[i];
-    StaticJsonDocument<768> doc;
+    StaticJsonDocument<1536> doc;
     doc["v"] = 1;
     doc["bootId"] = bootId;
     doc["connectionId"] = connectionId;
@@ -201,7 +264,11 @@ void publishTelemetry() {
       if (controlFresh) doc["heaterOn"] = c.heaterOn; else doc["heaterOn"] = nullptr;
     }
     doc["outputFault"] = snapshot.outputFault;
+    doc["pcfFault"] = snapshot.pcfFault;
     doc["adsFault"] = snapshot.adsFault;
+    if (controlFresh && snapshot.displayI2cChecked)
+      doc["displayI2cFault"] = snapshot.displayI2cFault;
+    else doc["displayI2cFault"] = nullptr;
     doc["calibrationValid"] = c.calibrationValid;
     doc["enabled"] = c.settings.enabled;
     doc["revision"] = c.settings.revision;
@@ -456,7 +523,7 @@ void startAccessPoint() {
   if (apActive) return;
   WiFi.mode(WIFI_AP_STA);
   const String name = String("Ferment-") + deviceId.substring(deviceId.length() - 6);
-  if (!WiFi.softAP(name.c_str(), adminPassword.c_str())) {
+  if (!WiFi.softAP(name.c_str(), setupApPassword.c_str())) {
     Serial.println("[WiFi] Setup access point failed");
     return;
   }
@@ -471,11 +538,11 @@ void loadNetwork() {
     Serial.println("[NVS] Cannot open network settings");
     return;
   }
-  adminPassword = p.getString("admin", "");
-  if (adminPassword.length() < 12) {
-    adminPassword = randomHex(8);
-    if (p.putString("admin", adminPassword) == 0) {
-      adminPassword = "";
+  setupApPassword = p.getString("admin", "");
+  if (setupApPassword.length() < 12) {
+    setupApPassword = randomHex(8);
+    if (p.putString("admin", setupApPassword) == 0) {
+      setupApPassword = "";
       p.end();
       Serial.println("[NVS] Cannot save setup password");
       return;
@@ -500,7 +567,7 @@ void loadNetwork() {
       old.end();
     }
   }
-  Serial.printf("[SETUP] Local admin user: admin; password: %s\n", adminPassword.c_str());
+  Serial.printf("[SETUP] Access point password: %s\n", setupApPassword.c_str());
   networkReady = true;
 }
 
@@ -523,10 +590,11 @@ String input(const char* name, const String& value, const char* type = "text") {
 }
 
 void root() {
-  if (!authorized()) return;
   String page = "<!doctype html><meta name='viewport' content='width=device-width'>"
                 "<title>Ferment panel</title><h1>Ferment panel</h1><p>Device: ";
   page += htmlEscape(deviceId);
+  page += "</p><p>Firmware: ";
+  page += htmlEscape(buildinfo::kFirmwareVersion);
   page += "</p><p><a href='/status'>Status JSON</a></p>"
           "<h2>Wi-Fi and MQTT connection</h2><form method='post' action='/save'>";
   page += input("csrf", csrfToken, "hidden");
@@ -615,7 +683,8 @@ async function refreshStatus() {
       Number.isFinite(state.f2.heaterIntervalMs) ? state.f2.heaterIntervalMs + ' ms' : '--');
     setText('wifi-state', state.wifiConnected ? 'Connected: ' + state.wifiIp : 'Disconnected');
     setText('mqtt-state', yesNo(state.mqttConnected));
-    setText('control-state', yesNo(state.controlFresh));
+    setText('control-state', yesNo(state.controlFresh) + ', ' + state.controlStartup +
+      (state.controlStartupError ? ' (code ' + state.controlStartupError + ')' : ''));
     setText('output-state',
       state.outputFault === true ? 'FAULT' : state.outputFault === false ? 'OK' : '--');
     setText('ads-state',
@@ -690,10 +759,6 @@ void handleFirmwareUpdateUpload() {
     firmwareUpdateFinished = false;
     firmwareUpdateHasError = false;
     firmwareUpdateErrorMessage = "";
-    if (!web.authenticate("admin", adminPassword.c_str())) {
-      failFirmwareUpdate("Authentication required");
-      return;
-    }
     if (!csrfValid()) {
       failFirmwareUpdate("Invalid request token");
       return;
@@ -723,7 +788,6 @@ void handleFirmwareUpdateUpload() {
 }
 
 void handleFirmwareUpdateResult() {
-  if (!authorized()) return;
   if (!csrfValid()) {
     web.send(403, "text/plain", "Invalid request token");
     return;
@@ -749,7 +813,6 @@ void handleFirmwareUpdateResult() {
 }
 
 void save() {
-  if (!authorized()) return;
   if (!csrfValid()) { web.send(403, "text/plain", "Invalid request token"); return; }
   String newSsid = web.arg("ssid"), host = web.arg("host"), user = web.arg("user");
   String newWifiPassword = web.arg("wifiPass");
@@ -794,19 +857,18 @@ void save() {
 }
 
 void status() {
-  if (!authorized()) return;
   Panel::Snapshot snapshot;
   Panel::readSnapshot(snapshot);
   Panel::Calibration calibration[2] = {getCalibration(0), getCalibration(1)};
   OledMirror::Status mirror;
   OledMirror::getStatus(mirror);
   const uint32_t now = millis();
-  const bool wifiConnected = WiFi.status() == WL_CONNECTED;
+  const bool wifiConnected = stationConnected();
   const bool controlFresh = snapshot.updatedAt && now - snapshot.updatedAt <= 3000;
   const bool currentFrame = controlFresh && snapshot.ferminatorPowerOn && mirror.ready &&
       (!snapshot.mirrorInvalidated ||
        static_cast<int32_t>(mirror.lastUpdateMs - snapshot.mirrorValidAfter) > 0);
-  StaticJsonDocument<2048> doc;
+  StaticJsonDocument<3072> doc;
   doc["deviceId"] = deviceId;
   doc["bootId"] = bootId;
   doc["uptimeMs"] = now;
@@ -815,13 +877,19 @@ void status() {
   else doc["wifiIp"] = nullptr;
   doc["mqttConnected"] = mqtt.connected();
   doc["controlFresh"] = controlFresh;
+  doc["controlStartup"] = controlStartupStatusName(snapshot.controlStartup);
+  doc["controlStartupError"] = snapshot.controlStartupError;
   if (snapshot.updatedAt) doc["controlAgeMs"] = now - snapshot.updatedAt;
   else doc["controlAgeMs"] = nullptr;
   if (controlFresh && !snapshot.outputFault) doc["ferminatorPowerOn"] = snapshot.ferminatorPowerOn;
   else doc["ferminatorPowerOn"] = nullptr;
   doc["powerCycleStatus"] = powerCycleStatus(snapshot.powerCycle);
   doc["outputFault"] = snapshot.outputFault;
+  doc["pcfFault"] = snapshot.pcfFault;
   doc["adsFault"] = snapshot.adsFault;
+  if (controlFresh && snapshot.displayI2cChecked)
+    doc["displayI2cFault"] = snapshot.displayI2cFault;
+  else doc["displayI2cFault"] = nullptr;
   doc["oledReady"] = currentFrame;
   doc["oledRecovering"] = mirror.recovering ||
       (snapshot.mirrorInvalidated && !currentFrame);
@@ -915,6 +983,9 @@ void connectMqtt() {
   publishReported(0, 0, "current", true);
   publishReported(1, 0, "current", true);
   publishTelemetry();
+  faultReportPublished = false;
+  faultPublishFailed = false;
+  publishFaultsIfChanged();
   framePublished = false;
 }
 }
@@ -934,7 +1005,14 @@ void startNetwork() {
   WiFi.mode(WIFI_AP_STA);
   WiFi.setHostname(deviceId.c_str());
   startAccessPoint();
-  if (!ssid.isEmpty()) WiFi.begin(ssid.c_str(), wifiPassword.c_str());
+  if (!ssid.isEmpty()) {
+    Serial.println("[WiFi] Connecting to configured network");
+    lastWifiAttempt = millis();
+    if (WiFi.begin(ssid.c_str(), wifiPassword.c_str()) == WL_CONNECT_FAILED)
+      Serial.println("[WiFi] Failed to start connection");
+  } else {
+    Serial.println("[WiFi] No network configured; setup access point remains available");
+  }
   web.on("/", HTTP_GET, root);
   web.on("/status", HTTP_GET, status);
   web.on("/save", HTTP_POST, save);
@@ -959,21 +1037,25 @@ void networkLoop() {
   const uint32_t now = millis();
   if (apActive) dns.processNextRequest();
   web.handleClient();
-  if (WiFi.status() != WL_CONNECTED) {
+  if (!stationConnected()) {
+    if (stationWasConnected) Serial.println("[WiFi] Connection lost; starting setup access point");
     stationWasConnected = false;
     startAccessPoint();
     if (!ssid.isEmpty() && now - lastWifiAttempt >= 15000) {
-      WiFi.reconnect();
       lastWifiAttempt = now;
-    }
-    if (!stationWasConnected) {
-      stationWasConnected = true;
-      Serial.printf("[WiFi] Connected; address %s\n", WiFi.localIP().toString().c_str());
-      MDNS.end();
-      if (!MDNS.begin(deviceId.c_str())) Serial.println("[WiFi] mDNS start failed");
+      Serial.println("[WiFi] Retrying connection");
+      if (!WiFi.reconnect() &&
+          WiFi.begin(ssid.c_str(), wifiPassword.c_str()) == WL_CONNECT_FAILED)
+        Serial.println("[WiFi] Failed to retry connection");
     }
     if (mqtt.connected()) mqtt.disconnect();
     return;
+  }
+  if (!stationWasConnected) {
+    stationWasConnected = true;
+    Serial.printf("[WiFi] Connected; address %s\n", WiFi.localIP().toString().c_str());
+    MDNS.end();
+    if (!MDNS.begin(deviceId.c_str())) Serial.println("[WiFi] mDNS start failed");
   }
   if (apActive) {
     dns.stop();
@@ -989,6 +1071,7 @@ void networkLoop() {
     return;
   }
   mqtt.loop();
+  publishFaultsIfChanged();
   Result result{};
   while (xQueueReceive(results, &result, 0) == pdTRUE) {
     if (result.kind == CommandKind::Button) publishButtonResult(result.id, result.status);

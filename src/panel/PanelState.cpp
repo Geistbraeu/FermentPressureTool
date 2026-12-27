@@ -7,6 +7,19 @@ QueueHandle_t results = nullptr;
 static portMUX_TYPE snapshotMutex = portMUX_INITIALIZER_UNLOCKED;
 static Snapshot sharedSnapshot;
 
+const char* controlStartupStatusName(ControlStartupStatus status) {
+  switch (status) {
+    case ControlStartupStatus::Starting: return "starting";
+    case ControlStartupStatus::I2cInitFailed: return "i2c_init_failed";
+    case ControlStartupStatus::ExpanderInitFailed: return "pcf_init_failed";
+    case ControlStartupStatus::ExpanderArmFailed: return "pcf_arm_failed";
+    case ControlStartupStatus::WatchdogInitFailed: return "watchdog_init_failed";
+    case ControlStartupStatus::WatchdogSubscribeFailed: return "watchdog_subscribe_failed";
+    case ControlStartupStatus::Running: return "running";
+  }
+  return "unknown";
+}
+
 void readSnapshot(Snapshot& snapshot) {
   portENTER_CRITICAL(&snapshotMutex);
   snapshot = sharedSnapshot;
