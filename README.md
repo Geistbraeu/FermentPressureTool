@@ -58,7 +58,8 @@ The current **ESP32-S3-mini** firmware reserves four previously unused GPIOs:
 | 4 | 13 | Fan Speed |
 
 Other current S3 connections: F1 (Ferminator) pressure ADS1115 AIN1 and DS18B20 GPIO1;
-F2 (FermZilla) pressure AIN0 and DS18B20 GPIO2; local I2C SDA GPIO5 / SCL GPIO4,
+F2 (FermZilla) pressure AIN0 and DS18B20 GPIO2; the cabinet DS18B20 shares GPIO2
+and is identified by its saved ROM address; local I2C SDA GPIO5 / SCL GPIO4,
 PCF8574 outputs, passive OLED capture SDA GPIO9 / SCL GPIO8. The I2C monitor is for F2;
 the SPI monitor is for F1.
 The GPIO34/GPIO27 references above describe the older ESP32 hardware, not this build.

@@ -41,6 +41,11 @@ namespace PanelHardwareConfig {
   constexpr uint32_t WATCHDOG_TIMEOUT_SECONDS = 5;
 }
 
+namespace PanelTemperatureConfig {
+  constexpr char NVS_NAMESPACE[] = "temp-sensors";
+  constexpr char INTERNAL_SENSOR_ADDRESS_KEY[] = "internal";
+}
+
 namespace HardwareConfig {
   // Solenoid relay control
   constexpr int SOLENOID_PIN = 6;

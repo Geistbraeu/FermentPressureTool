@@ -1,4 +1,5 @@
 #include "panel/PanelState.h"
+#include "panel/PanelDisplay.h"
 #include "config.h"
 #include "device/FermenterControl.h"
 #include "device/OutputExpander.h"
@@ -8,6 +9,7 @@
 #include <OneWire.h>
 #include <Preferences.h>
 #include <Wire.h>
+#include <WiFi.h>
 #include <esp_task_wdt.h>
 #include <math.h>
 
@@ -42,8 +44,8 @@ constexpr uint32_t kSettingsMagic = 0x46455231;
 OneWire wire1(PanelHardwareConfig::TEMP_F1_PIN);
 OneWire wire2(PanelHardwareConfig::TEMP_F2_PIN);
 DallasTemperature temperatures[] = {DallasTemperature(&wire1), DallasTemperature(&wire2)};
-Adafruit_SH1107 oled1(128, 128, &Wire, -1, 100000, 100000);
-Adafruit_SH1107 oled2(128, 128, PanelHardwareConfig::OLED_F1_MOSI_PIN,
+Adafruit_SH1107 oled1(PanelDisplay::WIDTH, PanelDisplay::HEIGHT, &Wire, -1, 100000, 100000);
+Adafruit_SH1107 oled2(PanelDisplay::WIDTH, PanelDisplay::HEIGHT, PanelHardwareConfig::OLED_F1_MOSI_PIN,
                       PanelHardwareConfig::OLED_F1_SCK_PIN,
                       PanelHardwareConfig::OLED_F1_DC_PIN,
                       PanelHardwareConfig::OLED_F1_RESET_PIN,
@@ -79,6 +81,55 @@ bool readRegister(uint8_t reg, uint16_t& value) {
     return false;
   value = (static_cast<uint16_t>(Wire.read()) << 8) | static_cast<uint8_t>(Wire.read());
   return true;
+}
+
+bool validTemperatureAddress(const uint8_t* address) {
+  return address[0] == 0x28 && OneWire::crc8(address, 7) == address[7];
+}
+
+bool loadCabinetTemperatureAddress(DeviceAddress& address) {
+  Preferences prefs;
+  if (!prefs.begin(PanelTemperatureConfig::NVS_NAMESPACE, true) &&
+      !prefs.begin(PanelTemperatureConfig::NVS_NAMESPACE, false)) {
+    Serial.println("[1-Wire] Cannot open cabinet sensor address storage");
+    return false;
+  }
+
+  bool loaded = false;
+  if (!prefs.isKey(PanelTemperatureConfig::INTERNAL_SENSOR_ADDRESS_KEY)) {
+    Serial.println("[1-Wire] No saved cabinet DS18B20 address");
+  } else if (prefs.getBytesLength(PanelTemperatureConfig::INTERNAL_SENSOR_ADDRESS_KEY) !=
+                 sizeof(DeviceAddress) ||
+             prefs.getBytes(PanelTemperatureConfig::INTERNAL_SENSOR_ADDRESS_KEY, address,
+                            sizeof(DeviceAddress)) != sizeof(DeviceAddress) ||
+             !validTemperatureAddress(address)) {
+    Serial.println("[1-Wire] Saved cabinet DS18B20 address is invalid");
+  } else {
+    loaded = true;
+  }
+  prefs.end();
+  return loaded;
+}
+
+float readFermenterTemperature(uint8_t channel, const DeviceAddress& cabinetAddress,
+                               bool cabinetAddressValid) {
+  DallasTemperature& sensor = temperatures[channel];
+  if (channel != 1) return sensor.getTempCByIndex(0);
+
+  DeviceAddress address = {};
+  float value = DEVICE_DISCONNECTED_C;
+  bool found = false;
+  for (uint8_t index = 0; index < sensor.getDeviceCount(); ++index) {
+    if (!sensor.getAddress(address, index) || !validTemperatureAddress(address) ||
+        (cabinetAddressValid &&
+         memcmp(address, cabinetAddress, sizeof(DeviceAddress)) == 0)) {
+      continue;
+    }
+    if (found) return DEVICE_DISCONNECTED_C;
+    value = sensor.getTempC(address);
+    found = true;
+  }
+  return found ? value : DEVICE_DISCONNECTED_C;
 }
 
 void loadSettings(Panel::Snapshot& snapshot, Panel::Calibration (&cal)[2]) {
@@ -186,51 +237,22 @@ void result(const Panel::Command& command, const char* status) {
     Serial.println("[CTRL] Result queue full; confirmation lost");
 }
 
-void drawDisplay(Adafruit_SH1107& oled, const Panel::Snapshot& snapshot, uint8_t channel,
-                 uint8_t displayIndex) {
-  if (!snapshot.displayEnabled[displayIndex]) return;
-  const auto& c = snapshot.channel[channel];
-  oled.clearDisplay();
-  oled.setTextColor(SH110X_WHITE);
-  oled.setTextSize(1);
-  oled.setCursor(0, 0);
-  oled.print(channel ? "Fermenter 2" : "Fermenter 1");
-  if (channel && c.heaterOn) {
-    oled.setCursor(102, 0);
-    oled.print("HEAT");
-  }
-  oled.setCursor(0, 16);
-  oled.print("Pressure");
-  oled.setTextSize(2);
-  oled.setCursor(0, 26);
-  if (c.pressureValid) oled.print(c.pressureBar, 2); else oled.print("--");
-  oled.print(" bar");
-  oled.setTextSize(1);
-  oled.setCursor(0, 51);
-  oled.print("Temperature");
-  oled.setTextSize(2);
-  oled.setCursor(0, 61);
-  if (c.temperatureValid) oled.print(c.temperatureC, 1); else oled.print("--");
-  oled.print(" C");
-  oled.setTextSize(1);
-  if (channel) {
-    oled.setCursor(0, 84);
-    oled.print("Target: ");
-    if (c.settings.enabled) oled.print(c.settings.temperatureC, 1); else oled.print("--");
-    oled.print(" C");
-  }
-  oled.setCursor(0, 100);
-  oled.print("Valve: "); oled.print(c.valveOpen ? "OPEN" : "OFF");
-  if (snapshot.outputFault) {
-    oled.setCursor(0, 116);
-    oled.print("OUTPUT FAULT");
-  }
-  oled.display();
+String displayIpAddress() {
+  const String address = WiFi.status() == WL_CONNECTED
+      ? WiFi.localIP().toString()
+      : WiFi.softAPIP().toString();
+  return address == "0.0.0.0" ? "--" : address;
 }
 
-void drawDisplays(const Panel::Snapshot& snapshot, bool firstReady, bool secondReady) {
-  if (firstReady) drawDisplay(oled1, snapshot, 1, 0);
-  if (secondReady) drawDisplay(oled2, snapshot, 0, 1);
+void drawDisplays(const Panel::Snapshot& snapshot, bool firstReady, bool secondReady,
+                  float cabinetTemperatureC, bool cabinetTemperatureValid) {
+  const String ip = displayIpAddress();
+  if (firstReady)
+    PanelDisplay::draw(oled1, snapshot, 1, 0, ip, NAN,
+                       cabinetTemperatureC, cabinetTemperatureValid);
+  if (secondReady && snapshot.displayEnabled[1])
+    PanelDisplay::draw(oled2, snapshot, 0, 1, ip, temperatureRead(),
+                       cabinetTemperatureC, cabinetTemperatureValid);
 }
 
 void applyDisplaySettings(const Panel::Snapshot& snapshot, bool firstReady, bool secondReady) {
@@ -249,6 +271,9 @@ namespace Panel {
 void controlTask(void*) {
   Snapshot state;
   Calibration calibration[2];
+  DeviceAddress cabinetTemperatureAddress = {};
+  const bool cabinetTemperatureAddressValid =
+      loadCabinetTemperatureAddress(cabinetTemperatureAddress);
   loadSettings(state, calibration);
   if (!Wire.begin(PanelHardwareConfig::I2C_SDA_PIN, PanelHardwareConfig::I2C_SCL_PIN)) {
     Serial.println("[CTRL] I2C init failed");
@@ -282,6 +307,8 @@ void controlTask(void*) {
   }
 
   uint32_t tempStarted = millis();
+  float cabinetTemperatureC = 0;
+  bool cabinetTemperatureValid = false;
   uint32_t lastRediscover = millis();
   uint32_t lastDisplay = 0;
   uint32_t lastOutputCheck = 0;
@@ -496,7 +523,8 @@ void controlTask(void*) {
 
     if (now - tempStarted >= 800) {
       for (uint8_t i = 0; i < 2; ++i) {
-        float value = temperatures[i].getTempCByIndex(0);
+        const float value = readFermenterTemperature(
+            i, cabinetTemperatureAddress, cabinetTemperatureAddressValid);
         Channel& c = state.channel[i];
         c.temperatureValid = c.calibrationValid && isfinite(value) && value != DEVICE_DISCONNECTED_C &&
                              value >= -40.0f && value < 85.0f;
@@ -504,6 +532,13 @@ void controlTask(void*) {
           c.rawTemperatureC = value;
           c.temperatureC = value - calibration[i].temperatureOffset;
           c.temperatureAt = now;
+        }
+        if (i == 1 && cabinetTemperatureAddressValid) {
+          const float cabinetValue = temperatures[i].getTempC(cabinetTemperatureAddress);
+          cabinetTemperatureValid = isfinite(cabinetValue) &&
+              cabinetValue != DEVICE_DISCONNECTED_C && cabinetValue >= -55.0f &&
+              cabinetValue <= 125.0f;
+          if (cabinetTemperatureValid) cabinetTemperatureC = cabinetValue;
         }
         temperatures[i].requestTemperatures();
       }
@@ -579,7 +614,8 @@ void controlTask(void*) {
       ESP.restart();
     }
     if (!buttonActive && now - lastDisplay >= 1000) {
-      drawDisplays(state, display1, display2);
+      drawDisplays(state, display1, display2, cabinetTemperatureC,
+                   cabinetTemperatureValid);
       lastDisplay = now;
     }
     vTaskDelay(pdMS_TO_TICKS(20));
