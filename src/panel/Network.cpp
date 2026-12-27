@@ -13,9 +13,12 @@
 #include <WebServer.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <esp_sntp.h>
 #include <esp_system.h>
 #include <mbedtls/base64.h>
+#include <atomic>
 #include <math.h>
+#include <time.h>
 
 namespace {
 WebServer web(80);
@@ -42,6 +45,9 @@ bool apActive = false;
 bool networkReady = false;
 bool mqttReady = false;
 bool stationWasConnected = false;
+std::atomic<bool> timeSynchronized{false};
+uint32_t timeSyncStartedAt = 0;
+constexpr uint32_t TIME_SYNC_TIMEOUT_MS = 30000;
 uint32_t lastMqttAttempt = 0;
 uint32_t lastWifiAttempt = 0;
 uint32_t lastTelemetry = 0;
@@ -73,6 +79,10 @@ uint32_t lastFaultAttempt = 0;
 
 bool stationConnected() {
   return WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0);
+}
+
+void timeSyncCallback(struct timeval*) {
+  timeSynchronized.store(true);
 }
 
 String htmlEscape(String s) {
@@ -527,6 +537,8 @@ void startAccessPoint() {
     Serial.println("[WiFi] Setup access point failed");
     return;
   }
+  if (!WiFi.setTxPower(WIFI_POWER_11dBm))
+    Serial.println("[WiFi] Failed to set transmit power to 11 dBm");
   apActive = true;
   if (!dns.start(53, "*", WiFi.softAPIP())) Serial.println("[WiFi] Captive DNS failed");
   Serial.printf("[WiFi] Setup AP %s; address %s\n", name.c_str(), WiFi.softAPIP().toString().c_str());
@@ -589,7 +601,22 @@ String input(const char* name, const String& value, const char* type = "text") {
   return String("<input name='") + name + "' type='" + type + "' value='" + htmlEscape(value) + "'>";
 }
 
+String pressureScaleSelect(const char* name, float currentScale) {
+  String select = String("<select name='") + name + "'>";
+  if (currentScale != 30.0f && currentScale != 100.0f) {
+    select += "<option value='current' selected>Current (" +
+        String(currentScale, 1) + " PSI)</option>";
+  }
+  for (const uint8_t scale : {30, 100}) {
+    select += String("<option value='") + scale + "'" +
+        (currentScale == scale ? " selected" : "") + ">0-" + scale + " PSI</option>";
+  }
+  select += "</select>";
+  return select;
+}
+
 void root() {
+  const Panel::Calibration calibration[2] = {getCalibration(0), getCalibration(1)};
   String page = "<!doctype html><meta name='viewport' content='width=device-width'>"
                 "<title>Ferment panel</title><h1>Ferment panel</h1><p>Device: ";
   page += htmlEscape(deviceId);
@@ -612,9 +639,15 @@ void root() {
   page += "<br>CA certificate PEM<br><textarea name='ca' rows='6' cols='40'>" +
           htmlEscape(caCertificate) + "</textarea>";
   page += "<p><button>Save connection settings</button></p></form>"
+          "<h2>Pressure sensor scales</h2><form method='post' action='/calibration'>";
+  page += input("csrf", csrfToken, "hidden");
+  page += "<p>F1 / Ferminator: " + pressureScaleSelect("f1Scale", calibration[0].maxPsi) +
+          "<br>F2 / FermZilla: " + pressureScaleSelect("f2Scale", calibration[1].maxPsi) +
+          "</p><p><button>Save sensor scales</button></p></form>"
           "<h2>Live values</h2>"
           "<p>Wi-Fi: <span id='wifi-state'>Loading</span>; MQTT: <span id='mqtt-state'>Loading</span>; "
           "control: <span id='control-state'>Loading</span></p>"
+          "<p>Device time (UTC): <span id='time-state' role='status'>Loading</span></p>"
           "<p>Outputs: <span id='output-state'>Loading</span>; ADS1115: <span id='ads-state'>Loading</span>; "
           "Ferminator OLED capture: <span id='oled-state'>Loading</span></p>"
           "<table><thead><tr><th>Value</th><th>F1 / Ferminator</th><th>F2 / FermZilla</th></tr></thead><tbody>"
@@ -683,6 +716,15 @@ async function refreshStatus() {
       Number.isFinite(state.f2.heaterIntervalMs) ? state.f2.heaterIntervalMs + ' ms' : '--');
     setText('wifi-state', state.wifiConnected ? 'Connected: ' + state.wifiIp : 'Disconnected');
     setText('mqtt-state', yesNo(state.mqttConnected));
+    const timeMessages = {
+      waiting_wifi: 'Waiting for Wi-Fi',
+      syncing: 'Waiting for NTP synchronization',
+      error: 'NTP synchronization failed or timed out; retrying',
+      clock_error: 'Device clock unavailable'
+    };
+    setText('time-state', state.timeStatus === 'synced'
+      ? state.timeUtc + ' (synchronized since boot)'
+      : (timeMessages[state.timeStatus] || 'Time unavailable'));
     setText('control-state', yesNo(state.controlFresh) + ', ' + state.controlStartup +
       (state.controlStartupError ? ' (code ' + state.controlStartupError + ')' : ''));
     setText('output-state',
@@ -705,6 +747,7 @@ async function refreshStatus() {
     setText('heater-interval', '--');
     setText('wifi-state', '--');
     setText('mqtt-state', '--');
+    setText('time-state', 'Status unavailable');
     setText('control-state', 'Status unavailable');
     setText('output-state', '--');
     setText('ads-state', '--');
@@ -741,6 +784,66 @@ firmwareForm.addEventListener('submit', async event => {
 bool putString(Preferences& p, const char* key, const String& value) {
   if (value.isEmpty()) return !p.isKey(key) || p.remove(key);
   return p.putString(key, value) == value.length();
+}
+
+bool selectedPressureScale(const String& value, float currentScale, float& scale) {
+  if (value == "30") scale = 30.0f;
+  else if (value == "100") scale = 100.0f;
+  else if (value == "current") scale = currentScale;
+  else return false;
+  return true;
+}
+
+void saveCalibration() {
+  if (!csrfValid()) { web.send(403, "text/plain", "Invalid request token"); return; }
+
+  Panel::Calibration calibration[2] = {getCalibration(0), getCalibration(1)};
+  float scales[2];
+  if (!selectedPressureScale(web.arg("f1Scale"), calibration[0].maxPsi, scales[0]) ||
+      !selectedPressureScale(web.arg("f2Scale"), calibration[1].maxPsi, scales[1])) {
+    web.send(400, "text/plain", "Invalid pressure sensor scale");
+    return;
+  }
+  const bool changed[2] = {
+      scales[0] != calibration[0].maxPsi, scales[1] != calibration[1].maxPsi};
+  if (!changed[0] && !changed[1]) {
+    web.send(200, "text/plain", "Sensor scales unchanged");
+    return;
+  }
+
+  Panel::Snapshot snapshot;
+  Panel::readSnapshot(snapshot);
+  if (!snapshot.updatedAt || millis() - snapshot.updatedAt > 3000) {
+    web.send(503, "text/plain", "Control is unavailable; sensor scales were not saved");
+    return;
+  }
+
+  Preferences prefs;
+  if (!prefs.begin("panelctrl", false)) {
+    web.send(500, "text/plain", "Cannot open sensor settings storage");
+    return;
+  }
+  for (uint8_t i = 0; i < 2; ++i) calibration[i].maxPsi = scales[i];
+  const bool saved1 = !changed[0] ||
+      prefs.putBytes("cal1", &calibration[0], sizeof(calibration[0])) == sizeof(calibration[0]);
+  const bool saved2 = !changed[1] ||
+      prefs.putBytes("cal2", &calibration[1], sizeof(calibration[1])) == sizeof(calibration[1]);
+  prefs.end();
+  if (!saved1 || !saved2) {
+    Serial.println("[NVS] Failed to save pressure sensor scale; some values may have changed");
+    web.send(500, "text/plain",
+             "Sensor scale save failed; some values may have changed. Check settings before retrying");
+    return;
+  }
+
+  Panel::Command command{};
+  command.kind = Panel::CommandKind::RestartPanel;
+  if (xQueueSend(Panel::commands, &command, 0) != pdTRUE) {
+    web.send(503, "text/plain",
+             "Sensor scales saved, but restart could not be scheduled; restart the panel manually");
+    return;
+  }
+  web.send(200, "text/plain", "Sensor scales saved; restarting to apply");
 }
 
 void failFirmwareUpdate(const String& message) {
@@ -868,7 +971,7 @@ void status() {
   const bool currentFrame = controlFresh && snapshot.ferminatorPowerOn && mirror.ready &&
       (!snapshot.mirrorInvalidated ||
        static_cast<int32_t>(mirror.lastUpdateMs - snapshot.mirrorValidAfter) > 0);
-  StaticJsonDocument<3072> doc;
+  StaticJsonDocument<3328> doc;
   doc["deviceId"] = deviceId;
   doc["bootId"] = bootId;
   doc["uptimeMs"] = now;
@@ -876,6 +979,24 @@ void status() {
   if (wifiConnected) doc["wifiIp"] = WiFi.localIP().toString();
   else doc["wifiIp"] = nullptr;
   doc["mqttConnected"] = mqtt.connected();
+  if (timeSynchronized.load()) {
+    const time_t currentTime = time(nullptr);
+    struct tm utc;
+    char formattedTime[21];
+    if (gmtime_r(&currentTime, &utc) &&
+        strftime(formattedTime, sizeof(formattedTime), "%Y-%m-%dT%H:%M:%SZ", &utc)) {
+      doc["timeStatus"] = "synced";
+      doc["timeUtc"] = formattedTime;
+    } else {
+      doc["timeStatus"] = "clock_error";
+      doc["timeUtc"] = nullptr;
+    }
+  } else {
+    doc["timeStatus"] = !wifiConnected ? "waiting_wifi"
+        : stationWasConnected && now - timeSyncStartedAt >= TIME_SYNC_TIMEOUT_MS
+            ? "error" : "syncing";
+    doc["timeUtc"] = nullptr;
+  }
   doc["controlFresh"] = controlFresh;
   doc["controlStartup"] = controlStartupStatusName(snapshot.controlStartup);
   doc["controlStartupError"] = snapshot.controlStartupError;
@@ -1016,8 +1137,11 @@ void startNetwork() {
   web.on("/", HTTP_GET, root);
   web.on("/status", HTTP_GET, status);
   web.on("/save", HTTP_POST, save);
+  web.on("/calibration", HTTP_POST, saveCalibration);
   web.on("/update", HTTP_POST, handleFirmwareUpdateResult, handleFirmwareUpdateUpload);
   web.begin();
+  sntp_set_time_sync_notification_cb(timeSyncCallback);
+  configTime(0, 0, timeServer.c_str());
   if (!mqtt.setBufferSize(4096)) {
     Serial.println("[MQTT] Buffer allocation failed");
     return;
@@ -1029,7 +1153,6 @@ void startNetwork() {
   mqtt.setKeepAlive(20);
   mqtt.setSocketTimeout(2);
   secureClient.setHandshakeTimeout(5);
-  configTime(0, 0, timeServer.c_str());
 }
 
 void networkLoop() {
@@ -1053,6 +1176,7 @@ void networkLoop() {
   }
   if (!stationWasConnected) {
     stationWasConnected = true;
+    timeSyncStartedAt = now;
     Serial.printf("[WiFi] Connected; address %s\n", WiFi.localIP().toString().c_str());
     MDNS.end();
     if (!MDNS.begin(deviceId.c_str())) Serial.println("[WiFi] mDNS start failed");

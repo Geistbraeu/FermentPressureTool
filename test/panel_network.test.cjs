@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
+const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'panel', 'Network.cpp'), 'utf8');
 
@@ -47,12 +48,13 @@ test('connection announcement and mDNS initialization happen once per ready tran
 });
 
 test('local portal is accessible without HTTP authentication, while writes retain CSRF checks', () => {
-  for (const name of ['root', 'status', 'save', 'handleFirmwareUpdateUpload',
+  for (const name of ['root', 'status', 'save', 'saveCalibration', 'handleFirmwareUpdateUpload',
     'handleFirmwareUpdateResult']) {
     const handler = blockAfter(source, `void ${name}()`);
     assert.doesNotMatch(handler, /authorized\(|web\.authenticate\(|requestAuthentication\(/);
   }
-  for (const name of ['save', 'handleFirmwareUpdateUpload', 'handleFirmwareUpdateResult']) {
+  for (const name of ['save', 'saveCalibration', 'handleFirmwareUpdateUpload',
+    'handleFirmwareUpdateResult']) {
     assert.match(blockAfter(source, `void ${name}()`), /csrfValid\(\)/);
   }
   assert.match(blockAfter(source, 'void startAccessPoint()'),
@@ -64,6 +66,84 @@ test('portal displays the firmware version from build metadata', () => {
   assert.match(source, /#include "build_info\.h"/);
   assert.match(root, /Firmware: /);
   assert.match(root, /htmlEscape\(buildinfo::kFirmwareVersion\)/);
+});
+
+test('pressure sensor scales are independently selectable and saved with a restart', () => {
+  const root = blockAfter(source, 'void root()');
+  assert.match(root, /Pressure sensor scales/);
+  assert.match(root, /pressureScaleSelect\("f1Scale", calibration\[0\]\.maxPsi\)/);
+  assert.match(root, /pressureScaleSelect\("f2Scale", calibration\[1\]\.maxPsi\)/);
+  const scaleSelect = blockAfter(source, 'String pressureScaleSelect(');
+  assert.match(scaleSelect, /30/);
+  assert.match(scaleSelect, /100/);
+
+  const saveCalibration = blockAfter(source, 'void saveCalibration()');
+  assert.match(saveCalibration, /csrfValid\(\)/);
+  assert.match(saveCalibration, /selectedPressureScale\(web\.arg\("f1Scale"\)/);
+  assert.match(saveCalibration, /selectedPressureScale\(web\.arg\("f2Scale"\)/);
+  assert.match(saveCalibration, /prefs\.putBytes\("cal1"/);
+  assert.match(saveCalibration, /prefs\.putBytes\("cal2"/);
+  assert.match(saveCalibration, /CommandKind::RestartPanel/);
+  assert.match(source, /web\.on\("\/calibration", HTTP_POST, saveCalibration\)/);
+});
+
+test('Wi-Fi transmit power is capped at 11 dBm after starting the access point', () => {
+  const accessPoint = blockAfter(source, 'void startAccessPoint()');
+  assert.ok(accessPoint.indexOf('WiFi.softAP(') < accessPoint.indexOf('WiFi.setTxPower('));
+  assert.match(accessPoint, /WiFi\.setTxPower\(WIFI_POWER_11dBm\)/);
+  assert.match(accessPoint, /Failed to set transmit power to 11 dBm/);
+});
+
+test('time status follows NTP callbacks and reports a timeout without blocking', () => {
+  const start = blockAfter(source, 'void startNetwork()');
+  assert.ok(start.indexOf('sntp_set_time_sync_notification_cb(timeSyncCallback)') <
+    start.indexOf('configTime(0, 0, timeServer.c_str())'));
+  assert.match(blockAfter(source, 'void timeSyncCallback('), /timeSynchronized\.store\(true\)/);
+  const status = blockAfter(source, 'void status()');
+  assert.match(status, /timeSynchronized\.load\(\)/);
+  assert.match(status, /gmtime_r\(&currentTime, &utc\)/);
+  assert.match(status, /strftime\(formattedTime,[\s\S]*?"%Y-%m-%dT%H:%M:%SZ"/);
+  assert.match(status, /!wifiConnected \? "waiting_wifi"/);
+  assert.match(status, /now - timeSyncStartedAt >= TIME_SYNC_TIMEOUT_MS/);
+  assert.match(status, /\? "error" : "syncing"/);
+  assert.match(status, /doc\["timeUtc"\] = nullptr/);
+  assert.match(source, /TIME_SYNC_TIMEOUT_MS = 30000/);
+  assert.match(blockAfter(blockAfter(source, 'void networkLoop()'), 'if (!stationWasConnected)'),
+    /timeSyncStartedAt = now/);
+});
+
+test('portal renders device time, synchronization states and status failures', async () => {
+  const script = source.slice(source.indexOf('const setText = '),
+    source.indexOf('refreshStatus();'));
+  const elements = new Map();
+  let state;
+  const context = vm.createContext({
+    document: {
+      getElementById(id) {
+        if (!elements.has(id)) elements.set(id, { textContent: '' });
+        return elements.get(id);
+      }
+    },
+    fetch: async () => {
+      if (state === null) throw new Error('offline');
+      return { ok: true, json: async () => ({ f1: {}, f2: {}, ...state }) };
+    }
+  });
+  vm.runInContext(script, context);
+  for (const [status, utc, expected] of [
+    ['waiting_wifi', null, 'Waiting for Wi-Fi'],
+    ['syncing', null, 'Waiting for NTP synchronization'],
+    ['error', null, 'NTP synchronization failed or timed out; retrying'],
+    ['clock_error', null, 'Device clock unavailable'],
+    ['synced', '2026-12-27T19:58:17Z', '2026-12-27T19:58:17Z (synchronized since boot)']
+  ]) {
+    state = { timeStatus: status, timeUtc: utc };
+    await context.refreshStatus();
+    assert.equal(elements.get('time-state').textContent, expected);
+  }
+  state = null;
+  await context.refreshStatus();
+  assert.equal(elements.get('time-state').textContent, 'Status unavailable');
 });
 
 test('fault state is retained, republished on reconnect and retried after publish failure', () => {

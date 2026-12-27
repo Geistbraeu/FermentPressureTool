@@ -4,6 +4,11 @@
 
 > The documentation below describes the legacy `esp32-s3-mini` environment. The new default `esp32-s3-panel` targets two fermenters; see [hardware.md](hardware.md) for wiring and setup, and [server-agent.md](server-agent.md) for MQTT. The new firmware has been built and its connected hardware has been tested.
 
+The panel portal and `/status` show the device clock in UTC after an NTP response.
+If no response arrives within 30 seconds of connecting to Wi-Fi, an error is
+shown while synchronization continues. The clock keeps running after a successful
+sync even without a network connection, so its continued accuracy is not guaranteed.
+
 A device for monitoring and controlling the fermentation process with real-time pressure and temperature measurement.
 
 ## 📋 Project Overview
