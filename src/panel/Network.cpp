@@ -8,6 +8,7 @@
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include <PubSubClient.h>
+#include <Update.h>
 #include <WebServer.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -27,7 +28,6 @@ String connectionId;
 String topicRoot;
 String adminPassword;
 String csrfToken;
-String powerCycleToken;
 String ssid;
 String wifiPassword;
 String mqttHost;
@@ -50,6 +50,10 @@ uint32_t lastButtonSequence = 0;
 uint32_t lastActionSequence = 0;
 uint32_t lastDisplaySequence[2] = {0, 0};
 uint32_t mqttConnectedAt = 0;
+bool firmwareUpdateStarted = false;
+bool firmwareUpdateFinished = false;
+bool firmwareUpdateHasError = false;
+String firmwareUpdateErrorMessage;
 
 String htmlEscape(String s) {
   s.replace("&", "&amp;");
@@ -152,7 +156,7 @@ void publishActionResult(Panel::CommandKind kind, uint8_t channel,
   doc["status"] = status;
   const char* suffix = kind == Panel::CommandKind::RestartPower ? "f1/power/result"
                        : kind == Panel::CommandKind::DisplaySettings
-                           ? (channel ? "f2/display/result" : "f1/display/result")
+                           ? (channel ? "f1/display/result" : "f2/display/result")
                            : channel ? "f2/valve/result" : "f1/valve/result";
   publishJson(topic(suffix), doc);
 }
@@ -201,8 +205,9 @@ void publishTelemetry() {
     doc["calibrationValid"] = c.calibrationValid;
     doc["enabled"] = c.settings.enabled;
     doc["revision"] = c.settings.revision;
-    doc["displayBrightness"] = snapshot.displayBrightness[i];
-    doc["displayEnabled"] = snapshot.displayEnabled[i];
+    const uint8_t displayIndex = i ? 0 : 1;
+    doc["displayBrightness"] = snapshot.displayBrightness[displayIndex];
+    doc["displayEnabled"] = snapshot.displayEnabled[displayIndex];
     if (i == 0) {
       const bool currentFrame = controlFresh && snapshot.ferminatorPowerOn && mirror.ready &&
           (!snapshot.mirrorInvalidated ||
@@ -443,8 +448,8 @@ void mqttMessage(char* name, byte* payload, unsigned int length) {
   else if (topic("f1/valve") == name) handleAction(Panel::CommandKind::Valve, 0, obj);
   else if (topic("f2/valve") == name) handleAction(Panel::CommandKind::Valve, 1, obj);
   else if (topic("f1/power") == name) handleAction(Panel::CommandKind::RestartPower, 0, obj);
-  else if (topic("f1/display") == name) handleDisplay(0, obj);
-  else if (topic("f2/display") == name) handleDisplay(1, obj);
+  else if (topic("f1/display") == name) handleDisplay(1, obj);
+  else if (topic("f2/display") == name) handleDisplay(0, obj);
 }
 
 void startAccessPoint() {
@@ -519,13 +524,11 @@ String input(const char* name, const String& value, const char* type = "text") {
 
 void root() {
   if (!authorized()) return;
-  Panel::Calibration a = getCalibration(0), b = getCalibration(1);
-  Panel::Snapshot snapshot;
-  Panel::readSnapshot(snapshot);
   String page = "<!doctype html><meta name='viewport' content='width=device-width'>"
                 "<title>Ferment panel</title><h1>Ferment panel</h1><p>Device: ";
   page += htmlEscape(deviceId);
-  page += "</p><p><a href='/status'>Status JSON</a></p><form method='post' action='/save'>";
+  page += "</p><p><a href='/status'>Status JSON</a></p>"
+          "<h2>Wi-Fi and MQTT connection</h2><form method='post' action='/save'>";
   page += input("csrf", csrfToken, "hidden");
   page += "<h2>Wi-Fi</h2>SSID " + input("ssid", ssid);
   page += "<br>Password (empty = unchanged) " + input("wifiPass", "", "password");
@@ -540,81 +543,130 @@ void root() {
   page += "<br>NTP server " + input("ntp", timeServer);
   page += "<br>CA certificate PEM<br><textarea name='ca' rows='6' cols='40'>" +
           htmlEscape(caCertificate) + "</textarea>";
-  page += "<h2>Sensor calibration</h2><p>Voltage offset (V), full scale (PSI), temperature offset (C).</p>";
-  if (!snapshot.channel[0].calibrationValid || !snapshot.channel[1].calibrationValid)
-    page += "<p>Invalid stored calibration: affected control is disabled. Save corrected values.</p>";
-  page += "<p>F1 " + input("off1", String(a.offsetVoltage, 4), "number") + " " +
-          input("psi1", String(a.maxPsi, 2), "number") + " " + input("temp1", String(a.temperatureOffset, 2), "number") + "</p>";
-  page += "<p>F2 " + input("off2", String(b.offsetVoltage, 4), "number") + " " +
-          input("psi2", String(b.maxPsi, 2), "number") + " " + input("temp2", String(b.temperatureOffset, 2), "number") + "</p>";
-  page += "<p><button>Save and restart</button></p></form>";
-  page += "<h2>Displays</h2><form method='post' action='/display'>";
-  page += input("csrf", csrfToken, "hidden");
-  for (uint8_t i = 0; i < 2; ++i) {
-    const String displayNumber = String(i + 1);
-    const char* brightnessName = i ? "brightness2" : "brightness1";
-    const char* enabledName = i ? "enabled2" : "enabled1";
-    page += String("<p>Display ") + displayNumber + " brightness (1-255): " +
-        String("<input name='") + brightnessName +
-        "' type='number' min='1' max='255' value='" +
-        String(snapshot.displayBrightness[i]) + "'>" +
-        String("<label><input type='checkbox' name='") + enabledName + "' value='1'" +
-        (snapshot.displayEnabled[i] ? " checked" : "") + "> On</label></p>";
+  page += "<p><button>Save connection settings</button></p></form>"
+          "<h2>Live values</h2>"
+          "<p>Wi-Fi: <span id='wifi-state'>Loading</span>; MQTT: <span id='mqtt-state'>Loading</span>; "
+          "control: <span id='control-state'>Loading</span></p>"
+          "<p>Outputs: <span id='output-state'>Loading</span>; ADS1115: <span id='ads-state'>Loading</span>; "
+          "Ferminator OLED capture: <span id='oled-state'>Loading</span></p>"
+          "<table><thead><tr><th>Value</th><th>F1 / Ferminator</th><th>F2 / FermZilla</th></tr></thead><tbody>"
+          "<tr><th>Control enabled</th><td id='f1-enabled'></td><td id='f2-enabled'></td></tr>"
+          "<tr><th>Pressure</th><td id='f1-pressure'></td><td id='f2-pressure'></td></tr>"
+          "<tr><th>Maximum / hysteresis</th><td id='f1-pressure-target'></td><td id='f2-pressure-target'></td></tr>"
+          "<tr><th>Pressure voltage</th><td id='f1-pressure-voltage'></td><td id='f2-pressure-voltage'></td></tr>"
+          "<tr><th>Pressure sensor</th><td id='f1-pressure-valid'></td><td id='f2-pressure-valid'></td></tr>"
+          "<tr><th>Temperature</th><td id='f1-temperature'></td><td id='f2-temperature'></td></tr>"
+          "<tr><th>Temperature sensor</th><td id='f1-temperature-valid'></td><td id='f2-temperature-valid'></td></tr>"
+          "<tr><th>Raw temperature</th><td id='f1-raw-temperature'></td><td id='f2-raw-temperature'></td></tr>"
+          "<tr><th>Temperature target / hysteresis</th><td>--</td><td id='f2-temperature-target'></td></tr>"
+          "<tr><th>Valve / mode</th><td id='f1-valve'></td><td id='f2-valve'></td></tr>"
+          "<tr><th>Heater</th><td>--</td><td id='f2-heater'></td></tr>"
+          "<tr><th>Calibration</th><td id='f1-calibration'></td><td id='f2-calibration'></td></tr>"
+          "</tbody></table>"
+          "<p>F2 heater interval: <span id='heater-interval'></span>; Ferminator power: "
+          "<span id='ferminator-power'></span>; power cycle: <span id='power-cycle'></span></p>"
+          "<p>Displays: I2C/F2 <span id='display1'></span>; SPI/F1 <span id='display2'></span>; "
+          "device uptime: <span id='uptime'></span></p>"
+          "<h2>Firmware update</h2>"
+          "<form id='firmware-update-form' method='post' enctype='multipart/form-data' action='/update?csrf=" +
+          csrfToken + "'>" + input("csrf", csrfToken, "hidden") +
+          "<input type='file' name='firmware' accept='.bin,application/octet-stream' required> "
+          "<button type='submit'>Upload firmware and restart</button></form>"
+          "<p id='firmware-update-status' role='status'></p>";
+  page += R"html(
+<script>
+const setText = (id, value) => { document.getElementById(id).textContent = value; };
+const fmt = (value, digits, unit) =>
+  Number.isFinite(value) ? value.toFixed(digits) + (unit ? ' ' + unit : '') : '--';
+const yesNo = value => value === true ? 'Yes' : value === false ? 'No' : '--';
+function renderChannel(name, channel) {
+  setText(name + '-enabled', yesNo(channel.enabled));
+  setText(name + '-pressure', fmt(channel.measuredPressureBar, 3, 'bar'));
+  setText(name + '-pressure-target',
+    fmt(channel.pressureBar, 3, 'bar') + ' / ' + fmt(channel.pressureHysteresisBar, 3, 'bar'));
+  setText(name + '-pressure-voltage', fmt(channel.pressureVoltage, 3, 'V'));
+  setText(name + '-pressure-valid',
+    yesNo(channel.pressureValid) + ' / ' +
+    (Number.isFinite(channel.pressureAgeMs) ? channel.pressureAgeMs + ' ms' : '--'));
+  setText(name + '-temperature', fmt(channel.measuredTemperatureC, 1, 'C'));
+  setText(name + '-temperature-valid',
+    yesNo(channel.temperatureValid) + ' / ' +
+    (Number.isFinite(channel.temperatureAgeMs) ? channel.temperatureAgeMs + ' ms' : '--'));
+  setText(name + '-raw-temperature', fmt(channel.rawTemperatureC, 1, 'C'));
+  setText(name + '-valve', yesNo(channel.valveOpen) + ' / ' + (channel.valveMode || '--'));
+  setText(name + '-calibration',
+    yesNo(channel.calibrationValid) + '; ' +
+    fmt(channel.pressureOffsetVoltage, 3, 'V') + ', ' +
+    fmt(channel.pressureMaxPsi, 1, 'PSI') + ', ' +
+    fmt(channel.temperatureOffsetC, 1, 'C offset'));
+}
+async function refreshStatus() {
+  try {
+    const response = await fetch('/status', { cache: 'no-store' });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const state = await response.json();
+    renderChannel('f1', state.f1);
+    renderChannel('f2', state.f2);
+    setText('f2-temperature-target',
+      fmt(state.f2.temperatureC, 1, 'C') + ' / ' +
+      fmt(state.f2.temperatureHysteresisC, 1, 'C'));
+    setText('f2-heater', yesNo(state.f2.heaterOn));
+    setText('heater-interval',
+      Number.isFinite(state.f2.heaterIntervalMs) ? state.f2.heaterIntervalMs + ' ms' : '--');
+    setText('wifi-state', state.wifiConnected ? 'Connected: ' + state.wifiIp : 'Disconnected');
+    setText('mqtt-state', yesNo(state.mqttConnected));
+    setText('control-state', yesNo(state.controlFresh));
+    setText('output-state',
+      state.outputFault === true ? 'FAULT' : state.outputFault === false ? 'OK' : '--');
+    setText('ads-state',
+      state.adsFault === true ? 'FAULT' : state.adsFault === false ? 'OK' : '--');
+    setText('oled-state', yesNo(state.oledReady) + ', errors ' + state.oledCaptureErrors +
+      ', recovering ' + yesNo(state.oledRecovering) +
+      ', age ' + (Number.isFinite(state.oledAgeMs) ? state.oledAgeMs + ' ms' : '--'));
+    setText('ferminator-power', yesNo(state.ferminatorPowerOn));
+    setText('power-cycle', state.powerCycleStatus || '--');
+    setText('display1', yesNo(state.display1Enabled) + ', ' + state.display1Brightness);
+    setText('display2', yesNo(state.display2Enabled) + ', ' + state.display2Brightness);
+    setText('uptime', Number.isFinite(state.uptimeMs) ? Math.floor(state.uptimeMs / 1000) + ' s' : '--');
+  } catch (error) {
+    renderChannel('f1', {});
+    renderChannel('f2', {});
+    setText('f2-temperature-target', '--');
+    setText('f2-heater', '--');
+    setText('heater-interval', '--');
+    setText('wifi-state', '--');
+    setText('mqtt-state', '--');
+    setText('control-state', 'Status unavailable');
+    setText('output-state', '--');
+    setText('ads-state', '--');
+    setText('oled-state', '--');
+    setText('ferminator-power', '--');
+    setText('power-cycle', '--');
+    setText('display1', '--');
+    setText('display2', '--');
+    setText('uptime', '--');
   }
-  page += "<p><button>Apply display settings</button></p></form>"
-          "<p>Brightness is saved. Displays always turn on after a restart.</p>";
-  page += "<h2>Ferminator emergency restart</h2>"
-          "<p>Use only if Ferminator is unresponsive. Its settings are not restored after power loss; "
-          "restore them manually afterwards.</p>"
-          "<form method='post' action='/restart-ferminator'>" +
-          input("csrf", csrfToken, "hidden") + input("actionToken", powerCycleToken, "hidden") +
-          "<label><input type='checkbox' name='confirm' value='1' required>"
-          " I understand the settings must be restored manually</label><br>"
-          "<button>Power-cycle Ferminator for 5 seconds</button></form>";
-  page.replace("type='number'", "type='number' step='any'");
+}
+refreshStatus();
+setInterval(refreshStatus, 2000);
+const firmwareForm = document.getElementById('firmware-update-form');
+firmwareForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const status = document.getElementById('firmware-update-status');
+  status.textContent = 'Uploading firmware...';
+  try {
+    const response = await fetch(firmwareForm.action, {
+      method: 'POST', body: new FormData(firmwareForm), cache: 'no-store'
+    });
+    const result = await response.json();
+    status.textContent = result.message || (response.ok ? 'Update uploaded; restarting.' : 'Update failed.');
+  } catch (error) {
+    status.textContent = 'Connection lost during update; the device may be restarting.';
+  }
+});
+</script>)html";
   web.sendHeader("Cache-Control", "no-store");
   web.send(200, "text/html; charset=utf-8", page);
-}
-
-bool parseFloat(const char* field, float& target) {
-  if (!web.hasArg(field)) return false;
-  const String value = web.arg(field);
-  if (value.isEmpty()) return false;
-  char* end = nullptr;
-  target = strtof(value.c_str(), &end);
-  return end && *end == '\0' && isfinite(target);
-}
-
-bool parseDisplayBrightness(const char* field, uint8_t& target) {
-  if (!web.hasArg(field)) return false;
-  const String value = web.arg(field);
-  if (value.isEmpty()) return false;
-  char* end = nullptr;
-  const unsigned long parsed = strtoul(value.c_str(), &end, 10);
-  if (!end || *end != '\0' || parsed > UINT16_MAX ||
-      !Panel::validDisplayBrightness(static_cast<uint16_t>(parsed))) return false;
-  target = static_cast<uint8_t>(parsed);
-  return true;
-}
-
-void updateDisplays() {
-  if (!authorized()) return;
-  if (!csrfValid()) { web.send(403, "text/plain", "Invalid request token"); return; }
-  Panel::Command command{};
-  command.kind = Panel::CommandKind::DisplaySettings;
-  command.displayMask = 0x03;
-  if (!parseDisplayBrightness("brightness1", command.displayBrightness[0]) ||
-      !parseDisplayBrightness("brightness2", command.displayBrightness[1])) {
-    web.send(400, "text/plain", "Brightness must be between 1 and 255");
-    return;
-  }
-  command.displayEnabled[0] = web.hasArg("enabled1");
-  command.displayEnabled[1] = web.hasArg("enabled2");
-  if (xQueueSend(Panel::commands, &command, 0) != pdTRUE) {
-    web.send(503, "text/plain", "Control queue busy; display settings were not applied");
-    return;
-  }
-  web.send(202, "text/plain", "Display settings queued");
 }
 
 bool putString(Preferences& p, const char* key, const String& value) {
@@ -622,10 +674,83 @@ bool putString(Preferences& p, const char* key, const String& value) {
   return p.putString(key, value) == value.length();
 }
 
+void failFirmwareUpdate(const String& message) {
+  firmwareUpdateHasError = true;
+  firmwareUpdateErrorMessage = message;
+  if (firmwareUpdateStarted) {
+    Update.abort();
+    firmwareUpdateStarted = false;
+  }
+}
+
+void handleFirmwareUpdateUpload() {
+  HTTPUpload& upload = web.upload();
+  if (upload.status == UPLOAD_FILE_START) {
+    firmwareUpdateStarted = false;
+    firmwareUpdateFinished = false;
+    firmwareUpdateHasError = false;
+    firmwareUpdateErrorMessage = "";
+    if (!web.authenticate("admin", adminPassword.c_str())) {
+      failFirmwareUpdate("Authentication required");
+      return;
+    }
+    if (!csrfValid()) {
+      failFirmwareUpdate("Invalid request token");
+      return;
+    }
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+      failFirmwareUpdate("Cannot start update; error " + String(Update.getError()));
+      return;
+    }
+    firmwareUpdateStarted = true;
+  } else if (upload.status == UPLOAD_FILE_WRITE) {
+    if (!firmwareUpdateStarted || firmwareUpdateHasError) return;
+    const size_t written = Update.write(upload.buf, upload.currentSize);
+    if (written != upload.currentSize) {
+      failFirmwareUpdate("Firmware write failed; error " + String(Update.getError()));
+    }
+  } else if (upload.status == UPLOAD_FILE_END) {
+    if (!firmwareUpdateStarted || firmwareUpdateHasError) return;
+    if (!Update.end(true)) {
+      failFirmwareUpdate("Firmware validation failed; error " + String(Update.getError()));
+      return;
+    }
+    firmwareUpdateStarted = false;
+    firmwareUpdateFinished = true;
+  } else if (upload.status == UPLOAD_FILE_ABORTED) {
+    failFirmwareUpdate("Firmware upload aborted");
+  }
+}
+
+void handleFirmwareUpdateResult() {
+  if (!authorized()) return;
+  if (!csrfValid()) {
+    web.send(403, "text/plain", "Invalid request token");
+    return;
+  }
+  if (firmwareUpdateHasError || !firmwareUpdateFinished) {
+    StaticJsonDocument<256> doc;
+    doc["success"] = false;
+    doc["message"] = firmwareUpdateErrorMessage.isEmpty()
+        ? "No complete firmware image uploaded" : firmwareUpdateErrorMessage;
+    String body;
+    serializeJson(doc, body);
+    web.sendHeader("Cache-Control", "no-store");
+    web.send(400, "application/json", body);
+    return;
+  }
+
+  firmwareUpdateFinished = false;
+  web.sendHeader("Cache-Control", "no-store");
+  web.send(200, "application/json",
+           "{\"success\":true,\"message\":\"Firmware uploaded. Rebooting...\"}");
+  delay(250);
+  ESP.restart();
+}
+
 void save() {
   if (!authorized()) return;
   if (!csrfValid()) { web.send(403, "text/plain", "Invalid request token"); return; }
-  Panel::Calibration a, b;
   String newSsid = web.arg("ssid"), host = web.arg("host"), user = web.arg("user");
   String newWifiPassword = web.arg("wifiPass");
   String newMqttPassword = web.arg("mqttPass");
@@ -641,12 +766,7 @@ void save() {
       host.length() <= 128 && user.length() <= 128 && newMqttPassword.length() <= 128 &&
       ca.length() <= 4096 && ntp.length() > 0 && ntp.length() <= 128 &&
       !port.isEmpty() && end && *end == '\0' && portNumber >= 1 && portNumber <= 65535 &&
-      (!tls || !ca.isEmpty()) &&
-      parseFloat("off1", a.offsetVoltage) && parseFloat("psi1", a.maxPsi) &&
-      parseFloat("temp1", a.temperatureOffset) &&
-      parseFloat("off2", b.offsetVoltage) && parseFloat("psi2", b.maxPsi) &&
-      parseFloat("temp2", b.temperatureOffset) &&
-      Panel::validCalibration(a) && Panel::validCalibration(b);
+      (!tls || !ca.isEmpty());
   if (!valid) { web.send(400, "text/plain", "Invalid settings"); return; }
   Preferences p;
   if (!p.begin("panelnet", false)) { web.send(500, "text/plain", "NVS unavailable"); return; }
@@ -657,11 +777,6 @@ void save() {
       p.putBool("mqttTls", tls) > 0 && putString(p, "mqttCa", ca) &&
       putString(p, "timeServer", ntp) && p.putBool("configured", true) > 0;
   p.end();
-  if (saved && p.begin("panelctrl", false)) {
-    saved = p.putBytes("cal1", &a, sizeof(a)) == sizeof(a) &&
-            p.putBytes("cal2", &b, sizeof(b)) == sizeof(b);
-    p.end();
-  } else saved = false;
   if (!saved) { web.send(500, "text/plain", "Settings save failed; some values may have changed"); return; }
   Panel::Snapshot snapshot;
   Panel::readSnapshot(snapshot);
@@ -675,65 +790,96 @@ void save() {
     web.send(503, "text/plain", "Settings saved, but restart could not be scheduled");
     return;
   }
-  web.send(200, "text/plain", "Saved; restarting after any active Ferminator power cycle");
-}
-
-void restartFerminator() {
-  if (!authorized()) return;
-  if (!csrfValid()) { web.send(403, "text/plain", "Invalid request token"); return; }
-  if (web.arg("confirm") != "1" || web.arg("actionToken") != powerCycleToken) {
-    web.send(400, "text/plain", "Confirmation required; reload the page before trying again");
-    return;
-  }
-  powerCycleToken = randomHex(16);
-  Panel::Snapshot snapshot;
-  Panel::readSnapshot(snapshot);
-  if (!snapshot.updatedAt || millis() - snapshot.updatedAt > 3000 || snapshot.outputFault) {
-    web.send(503, "text/plain", "Control outputs unavailable; Ferminator restart not scheduled");
-    return;
-  }
-  Panel::Command command{};
-  command.kind = Panel::CommandKind::RestartPower;
-  command.enqueuedAt = millis();
-  if (xQueueSend(Panel::commands, &command, 0) != pdTRUE) {
-    web.send(503, "text/plain", "Control queue busy");
-    return;
-  }
-  web.send(202, "text/plain", "Power-cycle requested; check status and the display");
+  web.send(200, "text/plain", "Connection settings saved; restarting");
 }
 
 void status() {
   if (!authorized()) return;
   Panel::Snapshot snapshot;
   Panel::readSnapshot(snapshot);
-  StaticJsonDocument<1024> doc;
+  Panel::Calibration calibration[2] = {getCalibration(0), getCalibration(1)};
+  OledMirror::Status mirror;
+  OledMirror::getStatus(mirror);
+  const uint32_t now = millis();
+  const bool wifiConnected = WiFi.status() == WL_CONNECTED;
+  const bool controlFresh = snapshot.updatedAt && now - snapshot.updatedAt <= 3000;
+  const bool currentFrame = controlFresh && snapshot.ferminatorPowerOn && mirror.ready &&
+      (!snapshot.mirrorInvalidated ||
+       static_cast<int32_t>(mirror.lastUpdateMs - snapshot.mirrorValidAfter) > 0);
+  StaticJsonDocument<2048> doc;
   doc["deviceId"] = deviceId;
   doc["bootId"] = bootId;
-  doc["uptimeMs"] = millis();
+  doc["uptimeMs"] = now;
+  doc["wifiConnected"] = wifiConnected;
+  if (wifiConnected) doc["wifiIp"] = WiFi.localIP().toString();
+  else doc["wifiIp"] = nullptr;
   doc["mqttConnected"] = mqtt.connected();
-  const bool controlFresh = snapshot.updatedAt && millis() - snapshot.updatedAt <= 3000;
   doc["controlFresh"] = controlFresh;
+  if (snapshot.updatedAt) doc["controlAgeMs"] = now - snapshot.updatedAt;
+  else doc["controlAgeMs"] = nullptr;
   if (controlFresh && !snapshot.outputFault) doc["ferminatorPowerOn"] = snapshot.ferminatorPowerOn;
   else doc["ferminatorPowerOn"] = nullptr;
   doc["powerCycleStatus"] = powerCycleStatus(snapshot.powerCycle);
   doc["outputFault"] = snapshot.outputFault;
   doc["adsFault"] = snapshot.adsFault;
+  doc["oledReady"] = currentFrame;
+  doc["oledRecovering"] = mirror.recovering ||
+      (snapshot.mirrorInvalidated && !currentFrame);
+  if (currentFrame) doc["oledAgeMs"] = now - mirror.lastUpdateMs;
+  else doc["oledAgeMs"] = nullptr;
+  doc["oledCaptureErrors"] = mirror.captureErrors;
   doc["display1Brightness"] = snapshot.displayBrightness[0];
   doc["display1Enabled"] = snapshot.displayEnabled[0];
   doc["display2Brightness"] = snapshot.displayBrightness[1];
   doc["display2Enabled"] = snapshot.displayEnabled[1];
   for (uint8_t i = 0; i < 2; ++i) {
+    const Panel::Channel& channel = snapshot.channel[i];
+    const bool pressureValid = controlFresh && channel.pressureValid;
+    const bool temperatureValid = controlFresh && channel.temperatureValid;
     JsonObject c = doc.createNestedObject(i ? "f2" : "f1");
-    addSettings(c, snapshot.channel[i].settings, i);
-    c["pressureValid"] = controlFresh && snapshot.channel[i].pressureValid;
-    c["calibrationValid"] = snapshot.channel[i].calibrationValid;
-    if (controlFresh && snapshot.channel[i].pressureValid) c["measuredPressureBar"] = snapshot.channel[i].pressureBar;
+    addSettings(c, channel.settings, i);
+    c["calibrationValid"] = channel.calibrationValid;
+    c["pressureValid"] = pressureValid;
+    if (pressureValid) c["measuredPressureBar"] = channel.pressureBar;
     else c["measuredPressureBar"] = nullptr;
-    c["temperatureValid"] = controlFresh && snapshot.channel[i].temperatureValid;
-    if (controlFresh && snapshot.channel[i].temperatureValid) c["measuredTemperatureC"] = snapshot.channel[i].temperatureC;
-    else c["measuredTemperatureC"] = nullptr;
-    if (controlFresh) c["valveOpen"] = snapshot.channel[i].valveOpen; else c["valveOpen"] = nullptr;
-    if (i) { if (controlFresh) c["heaterOn"] = snapshot.channel[i].heaterOn; else c["heaterOn"] = nullptr; }
+    if (controlFresh) c["pressureVoltage"] = channel.pressureVoltage;
+    else c["pressureVoltage"] = nullptr;
+    if (channel.pressureAt) c["pressureAgeMs"] = now - channel.pressureAt;
+    else c["pressureAgeMs"] = nullptr;
+    c["temperatureValid"] = temperatureValid;
+    if (temperatureValid) {
+      c["measuredTemperatureC"] = channel.temperatureC;
+      c["rawTemperatureC"] = channel.rawTemperatureC;
+    } else {
+      c["measuredTemperatureC"] = nullptr;
+      c["rawTemperatureC"] = nullptr;
+    }
+    if (channel.temperatureAt) c["temperatureAgeMs"] = now - channel.temperatureAt;
+    else c["temperatureAgeMs"] = nullptr;
+    c["pressureOffsetVoltage"] = calibration[i].offsetVoltage;
+    c["pressureMaxPsi"] = calibration[i].maxPsi;
+    c["temperatureOffsetC"] = calibration[i].temperatureOffset;
+    if (controlFresh) {
+      c["valveOpen"] = channel.valveOpen;
+      const uint32_t elapsed = now - channel.manualValveStartedAt;
+      const bool manual = FermenterControl::manualValveActive(
+          channel.manualValveOpen, now, channel.manualValveStartedAt);
+      c["valveMode"] = manual ? "manual_open" : "auto";
+      c["valveManualRemainingMs"] =
+          manual ? FermenterControl::MANUAL_VALVE_OPEN_MS - elapsed : 0;
+    } else {
+      c["valveOpen"] = nullptr;
+      c["valveMode"] = nullptr;
+      c["valveManualRemainingMs"] = nullptr;
+    }
+    if (i) {
+      if (controlFresh) c["heaterOn"] = channel.heaterOn;
+      else c["heaterOn"] = nullptr;
+    }
+  }
+  if (doc.overflowed()) {
+    web.send(500, "text/plain", "Status payload overflow");
+    return;
   }
   String body;
   serializeJson(doc, body);
@@ -783,7 +929,6 @@ void startNetwork() {
   bootId = randomHex(8);
   topicRoot = "ferment/" + deviceId + "/";
   csrfToken = randomHex(16);
-  powerCycleToken = randomHex(16);
   loadNetwork();
   if (!networkReady) return;
   WiFi.mode(WIFI_AP_STA);
@@ -793,8 +938,7 @@ void startNetwork() {
   web.on("/", HTTP_GET, root);
   web.on("/status", HTTP_GET, status);
   web.on("/save", HTTP_POST, save);
-  web.on("/display", HTTP_POST, updateDisplays);
-  web.on("/restart-ferminator", HTTP_POST, restartFerminator);
+  web.on("/update", HTTP_POST, handleFirmwareUpdateResult, handleFirmwareUpdateUpload);
   web.begin();
   if (!mqtt.setBufferSize(4096)) {
     Serial.println("[MQTT] Buffer allocation failed");

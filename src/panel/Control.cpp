@@ -12,13 +12,27 @@
 #include <math.h>
 
 namespace {
-constexpr uint8_t kPower = 4;
-constexpr uint8_t kValve1 = 5;
-constexpr uint8_t kValve2 = 6;
-constexpr uint8_t kHeater = 7;
+constexpr uint8_t kPower = PanelHardwareConfig::FERMINATOR_POWER_CHANNEL;
+constexpr uint8_t kValve1 = PanelHardwareConfig::FERMINATOR_SOLENOID_CHANNEL;
+constexpr uint8_t kValve2 = PanelHardwareConfig::FERMZILLA_SOLENOID_CHANNEL;
+constexpr uint8_t kHeater = PanelHardwareConfig::HEATER_CHANNEL;
+constexpr uint8_t kPressureAdsChannels[] = {
+    PanelHardwareConfig::PRESSURE_F1_CHANNEL,
+    PanelHardwareConfig::PRESSURE_F2_CHANNEL};
 constexpr uint32_t kButtonMs = 200;
 constexpr uint32_t kButtonGapMs = 200;
 constexpr float kPressurePsiToBar = 0.0689476f;
+
+uint8_t pcfButtonChannel(uint8_t button) {
+  switch (button) {
+    case 0: return PanelHardwareConfig::FERMINATOR_TEMP_UP_CHANNEL;
+    case 1: return PanelHardwareConfig::FERMINATOR_TEMP_DOWN_CHANNEL;
+    case 2: return PanelHardwareConfig::FERMINATOR_START_STOP_CHANNEL;
+    case 3: return PanelHardwareConfig::FERMINATOR_FAN_CHANNEL;
+    default: return 0xff;
+  }
+}
+
 struct StoredSettings {
   uint32_t magic;
   Panel::Settings settings;
@@ -29,11 +43,11 @@ OneWire wire1(PanelHardwareConfig::TEMP_F1_PIN);
 OneWire wire2(PanelHardwareConfig::TEMP_F2_PIN);
 DallasTemperature temperatures[] = {DallasTemperature(&wire1), DallasTemperature(&wire2)};
 Adafruit_SH1107 oled1(128, 128, &Wire, -1, 100000, 100000);
-Adafruit_SH1107 oled2(128, 128, PanelHardwareConfig::OLED_F2_MOSI_PIN,
-                      PanelHardwareConfig::OLED_F2_SCK_PIN,
-                      PanelHardwareConfig::OLED_F2_DC_PIN,
-                      PanelHardwareConfig::OLED_F2_RESET_PIN,
-                      PanelHardwareConfig::OLED_F2_CS_PIN);
+Adafruit_SH1107 oled2(128, 128, PanelHardwareConfig::OLED_F1_MOSI_PIN,
+                      PanelHardwareConfig::OLED_F1_SCK_PIN,
+                      PanelHardwareConfig::OLED_F1_DC_PIN,
+                      PanelHardwareConfig::OLED_F1_RESET_PIN,
+                      PanelHardwareConfig::OLED_F1_CS_PIN);
 
 bool writeMask(void*, uint8_t mask) {
   Wire.beginTransmission(PanelHardwareConfig::PCF8574_ADDRESS);
@@ -172,8 +186,9 @@ void result(const Panel::Command& command, const char* status) {
     Serial.println("[CTRL] Result queue full; confirmation lost");
 }
 
-void drawDisplay(Adafruit_SH1107& oled, const Panel::Snapshot& snapshot, uint8_t channel) {
-  if (!snapshot.displayEnabled[channel]) return;
+void drawDisplay(Adafruit_SH1107& oled, const Panel::Snapshot& snapshot, uint8_t channel,
+                 uint8_t displayIndex) {
+  if (!snapshot.displayEnabled[displayIndex]) return;
   const auto& c = snapshot.channel[channel];
   oled.clearDisplay();
   oled.setTextColor(SH110X_WHITE);
@@ -214,8 +229,8 @@ void drawDisplay(Adafruit_SH1107& oled, const Panel::Snapshot& snapshot, uint8_t
 }
 
 void drawDisplays(const Panel::Snapshot& snapshot, bool firstReady, bool secondReady) {
-  if (firstReady) drawDisplay(oled1, snapshot, 0);
-  if (secondReady) drawDisplay(oled2, snapshot, 1);
+  if (firstReady) drawDisplay(oled1, snapshot, 1, 0);
+  if (secondReady) drawDisplay(oled2, snapshot, 0, 1);
 }
 
 void applyDisplaySettings(const Panel::Snapshot& snapshot, bool firstReady, bool secondReady) {
@@ -294,7 +309,7 @@ void controlTask(void*) {
     }
 
     if (buttonActive && now - buttonAt >= kButtonMs) {
-      const bool released = outputs.set(activeButton.button, false);
+      const bool released = outputs.set(pcfButtonChannel(activeButton.button), false);
       if (!released) state.outputFault = true;
       result(activeButton, released ? "completed" : "output_error");
       buttonActive = false;
@@ -427,7 +442,7 @@ void controlTask(void*) {
         else if (!state.ferminatorPowerOn || buttonActive ||
                  (buttonReleasedBefore && now - buttonReleasedAt < kButtonGapMs))
           result(command, "busy");
-        else if (!outputs.set(command.button, true)) {
+        else if (!outputs.set(pcfButtonChannel(command.button), true)) {
           state.outputFault = true;
           result(command, "output_error");
         } else {
@@ -439,7 +454,8 @@ void controlTask(void*) {
     }
 
     if (!adcPending) {
-      const uint16_t config = static_cast<uint16_t>(0xc183u | (adcChannel << 12));
+      const uint8_t adsChannel = kPressureAdsChannels[adcChannel];
+      const uint16_t config = static_cast<uint16_t>(0xc183u | (adsChannel << 12));
       adcPending = writeRegister(1, config);
       adcStarted = now;
       if (!adcPending) {
@@ -449,11 +465,12 @@ void controlTask(void*) {
     } else if (now - adcStarted >= 15) {
       uint16_t raw = 0;
       uint16_t config = 0;
+      const uint8_t adsChannel = kPressureAdsChannels[adcChannel];
       const bool configOk = readRegister(1, config);
       if (configOk && !(config & 0x8000u) && now - adcStarted < 100) {
         vTaskDelay(pdMS_TO_TICKS(5));
       } else if (configOk && (config & 0x8000u) &&
-                 (config & 0x7fffu) == (0x4183u | (adcChannel << 12)) &&
+                 (config & 0x7fffu) == (0x4183u | (adsChannel << 12)) &&
                  readRegister(0, raw)) {
         adcPending = false;
         const float volts = static_cast<int16_t>(raw) * (6.144f / 32768.0f);

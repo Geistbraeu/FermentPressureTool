@@ -2,7 +2,7 @@
 
 # FermentPressureTool
 
-> The documentation below describes the legacy `esp32-s3-mini` environment. The new default `esp32-s3-panel` targets two fermenters; see [hardware.md](hardware.md) for wiring and setup, and [server-agent.md](server-agent.md) for MQTT. The new firmware has not yet been bench-tested.
+> The documentation below describes the legacy `esp32-s3-mini` environment. The new default `esp32-s3-panel` targets two fermenters; see [hardware.md](hardware.md) for wiring and setup, and [server-agent.md](server-agent.md) for MQTT. The new firmware has been built and its connected hardware has been tested.
 
 A device for monitoring and controlling the fermentation process with real-time pressure and temperature measurement.
 
@@ -57,8 +57,10 @@ The current **ESP32-S3-mini** firmware reserves four previously unused GPIOs:
 | 3 | 12 | Start/Stop |
 | 4 | 13 | Fan Speed |
 
-Other current S3 connections: pressure GPIO1, DS18B20 GPIO2, local I2C SDA GPIO5 /
-SCL GPIO4, valve GPIO6, passive OLED capture SDA GPIO9 / SCL GPIO8.
+Other current S3 connections: F1 (Ferminator) pressure ADS1115 AIN1 and DS18B20 GPIO1;
+F2 (FermZilla) pressure AIN0 and DS18B20 GPIO2; local I2C SDA GPIO5 / SCL GPIO4,
+PCF8574 outputs, passive OLED capture SDA GPIO9 / SCL GPIO8. The I2C monitor is for F2;
+the SPI monitor is for F1.
 The GPIO34/GPIO27 references above describe the older ESP32 hardware, not this build.
 
 Enable **Main Settings → Ferminator Control** to show buttons below the OLED mirror,
