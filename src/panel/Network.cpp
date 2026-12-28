@@ -250,6 +250,19 @@ void publishTelemetry() {
     doc["connectionId"] = connectionId;
     doc["uptimeMs"] = now;
     doc["controlFresh"] = controlFresh;
+    doc["chipTemperatureValid"] = controlFresh && snapshot.chipTemperatureValid;
+    if (controlFresh && snapshot.chipTemperatureValid)
+      doc["chipTemperatureC"] = snapshot.chipTemperatureC;
+    else doc["chipTemperatureC"] = nullptr;
+    if (snapshot.chipTemperatureAt) doc["chipTemperatureAgeMs"] = now - snapshot.chipTemperatureAt;
+    else doc["chipTemperatureAgeMs"] = nullptr;
+    doc["cabinetTemperatureValid"] = controlFresh && snapshot.cabinetTemperatureValid;
+    if (controlFresh && snapshot.cabinetTemperatureValid)
+      doc["cabinetTemperatureC"] = snapshot.cabinetTemperatureC;
+    else doc["cabinetTemperatureC"] = nullptr;
+    if (snapshot.cabinetTemperatureAt)
+      doc["cabinetTemperatureAgeMs"] = now - snapshot.cabinetTemperatureAt;
+    else doc["cabinetTemperatureAgeMs"] = nullptr;
     doc["pressureValid"] = controlFresh && c.pressureValid;
     if (controlFresh && c.pressureValid) doc["pressureBar"] = c.pressureBar;
     else doc["pressureBar"] = nullptr;

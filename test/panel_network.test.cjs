@@ -127,6 +127,20 @@ test('valve activity counter tracks open control samples and is published per fe
   assert.match(source, /Valve activity \/ hour/);
 });
 
+test('chip and cabinet temperatures are sampled and published with validity and age', () => {
+  const telemetry = blockAfter(source, 'void publishTelemetry()');
+  for (const field of ['chipTemperatureValid', 'chipTemperatureC', 'chipTemperatureAgeMs',
+    'cabinetTemperatureValid', 'cabinetTemperatureC', 'cabinetTemperatureAgeMs']) {
+    assert.match(telemetry, new RegExp(`doc\\["${field}"\\]`));
+  }
+  assert.match(telemetry, /controlFresh && snapshot\.chipTemperatureValid/);
+  assert.match(telemetry, /controlFresh && snapshot\.cabinetTemperatureValid/);
+  assert.match(controlSource,
+    /const float chipTemperatureC = temperatureRead\(\);[\s\S]*state\.chipTemperatureC = chipTemperatureC/);
+  assert.match(controlSource,
+    /state\.cabinetTemperatureC = cabinetTemperatureC;[\s\S]*state\.cabinetTemperatureAt = millis\(\)/);
+});
+
 test('Wi-Fi transmit power choices are saved and applied after starting the access point', () => {
   const accessPoint = blockAfter(source, 'void startAccessPoint()');
   assert.ok(accessPoint.indexOf('WiFi.softAP(') < accessPoint.indexOf('WiFi.setTxPower('));

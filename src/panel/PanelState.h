@@ -51,6 +51,12 @@ const char* controlStartupStatusName(ControlStartupStatus status);
 
 struct Snapshot {
   Channel channel[2];
+  float chipTemperatureC = 0;
+  uint32_t chipTemperatureAt = 0;
+  bool chipTemperatureValid = false;
+  float cabinetTemperatureC = 0;
+  uint32_t cabinetTemperatureAt = 0;
+  bool cabinetTemperatureValid = false;
   uint8_t displayBrightness[2] = {
       DEFAULT_DISPLAY_BRIGHTNESS, DEFAULT_DISPLAY_BRIGHTNESS};
   bool displayEnabled[2] = {true, true};

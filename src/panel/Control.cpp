@@ -646,6 +646,12 @@ void controlTask(void*) {
                                    : "[ADS] ADS1115 communication restored");
 
     if (now - tempStarted >= 800) {
+      const float chipTemperatureC = temperatureRead();
+      state.chipTemperatureValid = isfinite(chipTemperatureC);
+      if (state.chipTemperatureValid) {
+        state.chipTemperatureC = chipTemperatureC;
+        state.chipTemperatureAt = millis();
+      }
       for (uint8_t i = 0; i < 2; ++i) {
         const float value = readFermenterTemperature(
             i, cabinetTemperatureAddress, cabinetTemperatureAddressValid);
@@ -665,6 +671,11 @@ void controlTask(void*) {
           if (cabinetTemperatureValid) cabinetTemperatureC = cabinetValue;
         }
         temperatures[i].requestTemperatures();
+      }
+      state.cabinetTemperatureValid = cabinetTemperatureValid;
+      if (cabinetTemperatureValid) {
+        state.cabinetTemperatureC = cabinetTemperatureC;
+        state.cabinetTemperatureAt = millis();
       }
       tempStarted = millis();
     }
