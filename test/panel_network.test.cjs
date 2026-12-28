@@ -89,6 +89,35 @@ test('pressure sensor scales are independently selectable and saved with a resta
   assert.match(source, /web\.on\("\/calibration", HTTP_POST, saveCalibration\)/);
 });
 
+test('portal calibrates each pressure zero from an editable confirmed voltage', () => {
+  const root = blockAfter(source, 'void root()');
+  assert.match(root, /id='f1-calibrate'>Calibrate/);
+  assert.match(root, /id='f2-calibrate'>Calibrate/);
+  assert.match(root, /Точно принять <input id='zero-calibration-voltage'/);
+  assert.match(root, /zeroCalibrationVoltage\.value = channel\.pressureVoltage\.toFixed\(3\)/);
+  assert.match(root, /zeroCalibrationDialog\.showModal\(\)/);
+  assert.match(root, /zeroCalibrationNo\.addEventListener\('click'/);
+  assert.match(root, /zeroCalibrationYes\.addEventListener\('click'/);
+  assert.match(root, /fetch\('\/calibrate-zero'/);
+
+  const calibrateZero = blockAfter(source, 'void calibrateZero()');
+  assert.match(calibrateZero, /csrfValid\(\)/);
+  assert.match(calibrateZero, /channelName == "f1"[\s\S]*channelName == "f2"/);
+  assert.match(calibrateZero, /strtof\(offsetText\.c_str\(\), &end\)/);
+  assert.match(calibrateZero, /Panel::validCalibration\(calibration\)/);
+  assert.match(calibrateZero, /snapshot\.channel\[channel\]\.pressureValid/);
+  assert.match(calibrateZero, /prefs\.putBytes\(key, &calibration, sizeof\(calibration\)\)/);
+  assert.match(calibrateZero, /CommandKind::SetCalibration/);
+  assert.match(calibrateZero, /command\.calibration = calibration/);
+  assert.doesNotMatch(calibrateZero, /CommandKind::RestartPanel/);
+  assert.match(source, /web\.on\("\/calibrate-zero", HTTP_POST, calibrateZero\)/);
+
+  const control = blockAfter(controlSource, 'command.kind == CommandKind::SetCalibration');
+  assert.match(control, /calibration\[command\.channel\] = command\.calibration/);
+  assert.match(control, /pressureBarFromVoltage\(/);
+  assert.match(control, /channel\.pressureValid = false/);
+});
+
 test('ADS1115 sample rate is configurable, validated, stored and applied on restart', () => {
   const root = blockAfter(source, 'void root()');
   assert.match(root, /ADS1115 conversion rate/);

@@ -68,6 +68,12 @@ void updateValveActivity(ValveActivityWindow& window, bool valveOpen,
   count = window.count;
 }
 
+float pressureBarFromVoltage(float voltage, const Panel::Calibration& calibration) {
+  float pressure = (voltage - calibration.offsetVoltage) / 4.0f *
+      calibration.maxPsi * kPressurePsiToBar;
+  return pressure < 0 ? 0 : pressure;
+}
+
 uint16_t adsDataRateBits(uint16_t samplesPerSecond) {
   switch (samplesPerSecond) {
     case 16: return 0x0020u;
@@ -537,6 +543,22 @@ void controlTask(void*) {
           publishSnapshot(state);
           result(command, "applied");
         }
+      } else if (command.kind == CommandKind::SetCalibration) {
+        if (command.channel >= 2 || !validCalibration(command.calibration)) {
+          Serial.println("[CTRL] Rejected invalid pressure calibration command");
+        } else {
+          calibration[command.channel] = command.calibration;
+          Channel& channel = state.channel[command.channel];
+          channel.calibrationValid = true;
+          if (channel.pressureValid &&
+              channel.pressureVoltage >= 0.3f && channel.pressureVoltage <= 4.7f) {
+            channel.pressureBar = pressureBarFromVoltage(
+                channel.pressureVoltage, calibration[command.channel]);
+            channel.pressureAt = millis();
+          } else {
+            channel.pressureValid = false;
+          }
+        }
       } else if (command.kind == CommandKind::Valve) {
         if (millis() - command.observedUptimeMs > command.ttlMs) {
           result(command, "expired");
@@ -625,9 +647,7 @@ void controlTask(void*) {
         Channel& c = state.channel[adcChannel];
         c.pressureVoltage = volts;
         if (c.calibrationValid && volts >= 0.3f && volts <= 4.7f) {
-          float p = (volts - calibration[adcChannel].offsetVoltage) / 4.0f *
-                    calibration[adcChannel].maxPsi * kPressurePsiToBar;
-          if (p < 0) p = 0;
+          const float p = pressureBarFromVoltage(volts, calibration[adcChannel]);
           c.pressureBar = c.pressureValid ? c.pressureBar * 0.7f + p * 0.3f : p;
           c.pressureAt = now;
           c.pressureValid = true;

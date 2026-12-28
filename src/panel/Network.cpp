@@ -18,6 +18,7 @@
 #include <mbedtls/base64.h>
 #include <atomic>
 #include <math.h>
+#include <stdlib.h>
 #include <time.h>
 
 namespace {
@@ -736,7 +737,15 @@ void root() {
           "<tr><th>Valve activity / hour</th><td id='f1-valve-activity'></td><td id='f2-valve-activity'></td></tr>"
           "<tr><th>Heater</th><td>--</td><td id='f2-heater'></td></tr>"
           "<tr><th>Calibration</th><td id='f1-calibration'></td><td id='f2-calibration'></td></tr>"
+          "<tr><th>Zero calibration</th><td><button type='button' id='f1-calibrate'>Calibrate</button></td>"
+          "<td><button type='button' id='f2-calibrate'>Calibrate</button></td></tr>"
           "</tbody></table>"
+          "<dialog id='zero-calibration-dialog'>"
+          "<p>Точно принять <input id='zero-calibration-voltage' type='number' min='0.3' max='1.0' "
+          "step='0.001' required> V за 0?</p>"
+          "<p id='zero-calibration-status' role='status'></p>"
+          "<button type='button' id='zero-calibration-no'>Нет</button> "
+          "<button type='button' id='zero-calibration-yes'>Да</button></dialog>"
           "<p>F2 heater interval: <span id='heater-interval'></span>; Ferminator power: "
           "<span id='ferminator-power'></span>; power cycle: <span id='power-cycle'></span></p>"
           "<p>Displays: I2C/F2 <span id='display1'></span>; SPI/F1 <span id='display2'></span>; "
@@ -753,6 +762,12 @@ const setText = (id, value) => { document.getElementById(id).textContent = value
 const fmt = (value, digits, unit) =>
   Number.isFinite(value) ? value.toFixed(digits) + (unit ? ' ' + unit : '') : '--';
 const yesNo = value => value === true ? 'Yes' : value === false ? 'No' : '--';
+const zeroCalibrationDialog = document.getElementById('zero-calibration-dialog');
+const zeroCalibrationVoltage = document.getElementById('zero-calibration-voltage');
+const zeroCalibrationStatus = document.getElementById('zero-calibration-status');
+const zeroCalibrationYes = document.getElementById('zero-calibration-yes');
+const zeroCalibrationNo = document.getElementById('zero-calibration-no');
+let zeroCalibrationChannel = '';
 function renderChannel(name, channel) {
   setText(name + '-enabled', yesNo(channel.enabled));
   setText(name + '-pressure', fmt(channel.measuredPressureBar, 3, 'bar'));
@@ -776,6 +791,17 @@ function renderChannel(name, channel) {
     fmt(channel.pressureOffsetVoltage, 3, 'V') + ', ' +
     fmt(channel.pressureMaxPsi, 1, 'PSI') + ', ' +
     fmt(channel.temperatureOffsetC, 1, 'C offset'));
+  const calibrateButton = document.getElementById(name + '-calibrate');
+  calibrateButton.disabled = channel.pressureValid !== true ||
+    !Number.isFinite(channel.pressureVoltage);
+  calibrateButton.onclick = () => {
+    zeroCalibrationChannel = name;
+    zeroCalibrationVoltage.value = channel.pressureVoltage.toFixed(3);
+    zeroCalibrationStatus.textContent = '';
+    zeroCalibrationYes.disabled = false;
+    zeroCalibrationNo.disabled = false;
+    zeroCalibrationDialog.showModal();
+  };
 }
 async function refreshStatus() {
   try {
@@ -837,6 +863,31 @@ async function refreshStatus() {
 }
 refreshStatus();
 setInterval(refreshStatus, 2000);
+zeroCalibrationNo.addEventListener('click', () => zeroCalibrationDialog.close());
+zeroCalibrationYes.addEventListener('click', async () => {
+  if (!zeroCalibrationVoltage.reportValidity()) return;
+  zeroCalibrationYes.disabled = true;
+  zeroCalibrationNo.disabled = true;
+  zeroCalibrationStatus.textContent = 'Saving calibration...';
+  const csrf = document.querySelector('form[action="/calibration"] input[name="csrf"]').value;
+  try {
+    const response = await fetch('/calibrate-zero', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        csrf, channel: zeroCalibrationChannel, offsetVoltage: zeroCalibrationVoltage.value
+      }),
+      cache: 'no-store'
+    });
+    const message = await response.text();
+    if (!response.ok) throw new Error(message || 'Calibration failed');
+    zeroCalibrationStatus.textContent = message;
+  } catch (error) {
+    zeroCalibrationStatus.textContent = error.message || 'Calibration failed';
+    zeroCalibrationYes.disabled = false;
+    zeroCalibrationNo.disabled = false;
+  }
+});
 const firmwareForm = document.getElementById('firmware-update-form');
 firmwareForm.addEventListener('submit', async event => {
   event.preventDefault();
@@ -974,6 +1025,60 @@ void saveCalibration() {
     return;
   }
   web.send(200, "text/plain", "Sensor scales saved; restarting to apply");
+}
+
+void calibrateZero() {
+  if (!csrfValid()) { web.send(403, "text/plain", "Invalid request token"); return; }
+
+  const String channelName = web.arg("channel");
+  const uint8_t channel = channelName == "f1" ? 0 : channelName == "f2" ? 1 : 2;
+  if (channel >= 2) {
+    web.send(400, "text/plain", "Invalid fermenter");
+    return;
+  }
+  const String offsetText = web.arg("offsetVoltage");
+  char* end = nullptr;
+  const float offsetVoltage = strtof(offsetText.c_str(), &end);
+  Panel::Calibration calibration = getCalibration(channel);
+  calibration.offsetVoltage = offsetVoltage;
+  if (offsetText.isEmpty() || end == offsetText.c_str() || *end != '\0' ||
+      !Panel::validCalibration(calibration)) {
+    web.send(400, "text/plain", "Invalid zero offset; expected 0.3 to 1.0 V");
+    return;
+  }
+
+  Panel::Snapshot snapshot;
+  Panel::readSnapshot(snapshot);
+  if (!snapshot.updatedAt || millis() - snapshot.updatedAt > 3000 ||
+      !snapshot.channel[channel].pressureValid) {
+    web.send(503, "text/plain", "Fresh pressure sensor reading required; calibration was not saved");
+    return;
+  }
+
+  Preferences prefs;
+  if (!prefs.begin("panelctrl", false)) {
+    web.send(500, "text/plain", "Cannot open sensor settings storage");
+    return;
+  }
+  const char* key = channel ? "cal2" : "cal1";
+  const bool saved = prefs.putBytes(key, &calibration, sizeof(calibration)) == sizeof(calibration);
+  prefs.end();
+  if (!saved) {
+    Serial.printf("[NVS] Failed to save %s pressure zero offset\n", channel ? "F2" : "F1");
+    web.send(500, "text/plain", "Pressure zero calibration save failed");
+    return;
+  }
+
+  Panel::Command command{};
+  command.kind = Panel::CommandKind::SetCalibration;
+  command.channel = channel;
+  command.calibration = calibration;
+  if (xQueueSend(Panel::commands, &command, 0) != pdTRUE) {
+    web.send(503, "text/plain",
+             "Zero offset saved, but live update could not be scheduled; restart the panel manually");
+    return;
+  }
+  web.send(200, "text/plain", "Zero offset saved; live update queued");
 }
 
 void failFirmwareUpdate(const String& message) {
@@ -1278,6 +1383,7 @@ void startNetwork() {
   web.on("/status", HTTP_GET, status);
   web.on("/save", HTTP_POST, save);
   web.on("/calibration", HTTP_POST, saveCalibration);
+  web.on("/calibrate-zero", HTTP_POST, calibrateZero);
   web.on("/ads-rate", HTTP_POST, saveAdsRate);
   web.on("/update", HTTP_POST, handleFirmwareUpdateResult, handleFirmwareUpdateUpload);
   web.begin();

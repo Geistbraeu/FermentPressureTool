@@ -75,12 +75,13 @@ struct Snapshot {
 };
 
 enum class CommandKind : uint8_t {
-  Setpoints, Button, Valve, RestartPower, RestartPanel, DisplaySettings
+  Setpoints, SetCalibration, Button, Valve, RestartPower, RestartPanel, DisplaySettings
 };
 struct Command {
   CommandKind kind;
   uint8_t channel;
   Settings settings;
+  Calibration calibration;
   uint8_t displayMask;
   uint8_t displayBrightness[2];
   bool displayEnabled[2];
