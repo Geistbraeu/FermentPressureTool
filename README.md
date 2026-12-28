@@ -30,7 +30,7 @@ commands over MQTT. The application using MQTT is a separate project.
 The current default firmware is `esp32-s3-panel`. The old standalone firmware
 remains in `esp32-s3-mini`; its wiring and cloud integrations do not describe
 the current panel. The panel firmware has been built and connected hardware
-has been tested; perform the complete bench checks in [hardware.md](hardware.md)
+has been tested; perform the complete bench checks in [hardware.en.md](hardware.en.md)
 before using it with live equipment.
 
 ## Hardware
@@ -52,7 +52,7 @@ two displays.
 
 The F2 OLED uses I²C; the F1 OLED uses SPI. The cabinet sensor is identified
 by its saved ROM address. The ADS1115 uses 5 V and a 3.3 V ↔ 5 V I²C level
-shifter; the PCF8574 uses 3.3 V. See [hardware.md](hardware.md) for the full
+shifter; the PCF8574 uses 3.3 V. See [hardware.en.md](hardware.en.md) for the full
 wiring, electrical constraints, output-enable circuit and acceptance checks.
 
 ### Safety
@@ -133,7 +133,7 @@ The device subscribes with QoS 1 and publishes with QoS 0. Desired setpoints
 are retained; one-shot commands must not be retained or retried automatically.
 Button and output acknowledgements confirm the command, not the physical
 response. Returning a valve to automatic mode does not necessarily close it.
-See [hardware.md](hardware.md) for additional MQTT details.
+See [hardware.en.md](hardware.en.md) for additional MQTT details.
 
 ## Other firmware environments
 
