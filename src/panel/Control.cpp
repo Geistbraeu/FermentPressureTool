@@ -13,6 +13,7 @@
 #include <esp_task_wdt.h>
 #include <math.h>
 #include <new>
+#include <string.h>
 
 namespace {
 constexpr uint8_t kPower = PanelHardwareConfig::FERMINATOR_POWER_CHANNEL;
@@ -26,6 +27,46 @@ constexpr uint32_t kButtonMs = 200;
 constexpr uint32_t kButtonGapMs = 200;
 constexpr float kPressurePsiToBar = 0.0689476f;
 uint16_t adcDataRateSps = Panel::DEFAULT_ADS_RATE_SPS;
+constexpr uint16_t kValveActivityWindowSeconds = 3600;
+
+struct ValveActivityWindow {
+  uint16_t buckets[kValveActivityWindowSeconds] = {};
+  uint16_t currentBucket = 0;
+  uint32_t lastSecond = 0;
+  uint32_t count = 0;
+  bool initialized = false;
+};
+ValveActivityWindow valveActivity[2];
+
+void updateValveActivity(ValveActivityWindow& window, bool valveOpen,
+                         uint32_t nowMs, uint32_t& count) {
+  const uint32_t nowSecond = nowMs / 1000;
+  if (!window.initialized) {
+    window.lastSecond = nowSecond;
+    window.initialized = true;
+  } else {
+    const uint32_t elapsedSeconds = nowSecond - window.lastSecond;
+    if (elapsedSeconds >= kValveActivityWindowSeconds) {
+      memset(window.buckets, 0, sizeof(window.buckets));
+      window.count = 0;
+      window.currentBucket = 0;
+    } else {
+      for (uint32_t step = 0; step < elapsedSeconds; ++step) {
+        window.currentBucket =
+            (window.currentBucket + 1) % kValveActivityWindowSeconds;
+        window.count -= window.buckets[window.currentBucket];
+        window.buckets[window.currentBucket] = 0;
+      }
+    }
+    window.lastSecond = nowSecond;
+  }
+
+  if (valveOpen) {
+    ++window.buckets[window.currentBucket];
+    ++window.count;
+  }
+  count = window.count;
+}
 
 uint16_t adsDataRateBits(uint16_t samplesPerSecond) {
   switch (samplesPerSecond) {
@@ -682,6 +723,10 @@ void controlTask(void*) {
       state.channel[0].valveOpen = state.channel[1].valveOpen = false;
       state.channel[0].manualValveOpen = state.channel[1].manualValveOpen = false;
       state.channel[1].heaterOn = false;
+    }
+    for (uint8_t i = 0; i < 2; ++i) {
+      updateValveActivity(valveActivity[i], state.channel[i].valveOpen,
+                          millis(), state.channel[i].valveActivationsPerHour);
     }
     if (state.mirrorInvalidated && state.ferminatorPowerOn && !powerCycling) {
       OledMirror::Status mirror;

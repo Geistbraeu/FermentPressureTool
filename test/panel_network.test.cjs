@@ -111,6 +111,22 @@ test('ADS1115 sample rate is configurable, validated, stored and applied on rest
   assert.match(controlSource, /0x4103u \| \(adsChannel << 12\) \| adsDataRateBits\(adcDataRateSps\)/);
 });
 
+test('valve activity counter tracks open control samples and is published per fermenter', () => {
+  const activity = blockAfter(controlSource, 'void updateValveActivity(');
+  assert.match(activity, /elapsedSeconds >= kValveActivityWindowSeconds/);
+  assert.match(activity, /window\.count -= window\.buckets\[window\.currentBucket\]/);
+  assert.match(activity, /if \(valveOpen\)[\s\S]*\+\+window\.buckets\[window\.currentBucket\][\s\S]*\+\+window\.count/);
+  assert.match(controlSource, /updateValveActivity\(valveActivity\[i\], state\.channel\[i\]\.valveOpen/);
+  assert.match(controlSource, /uint16_t buckets\[kValveActivityWindowSeconds\]/);
+  assert.match(blockAfter(source, 'void publishTelemetry()'),
+    /doc\["valveActivationsPerHour"\] = c\.valveActivationsPerHour/);
+  assert.match(blockAfter(source, 'void status()'),
+    /c\["valveActivationsPerHour"\] = channel\.valveActivationsPerHour/);
+  assert.match(blockAfter(source, 'function renderChannel(name, channel)'),
+    /channel\.valveActivationsPerHour/);
+  assert.match(source, /Valve activity \/ hour/);
+});
+
 test('Wi-Fi transmit power choices are saved and applied after starting the access point', () => {
   const accessPoint = blockAfter(source, 'void startAccessPoint()');
   assert.ok(accessPoint.indexOf('WiFi.softAP(') < accessPoint.indexOf('WiFi.setTxPower('));

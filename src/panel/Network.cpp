@@ -260,6 +260,8 @@ void publishTelemetry() {
     else doc["temperatureC"] = nullptr;
     if (c.temperatureAt) doc["temperatureAgeMs"] = now - c.temperatureAt;
     else doc["temperatureAgeMs"] = nullptr;
+    if (controlFresh) doc["valveActivationsPerHour"] = c.valveActivationsPerHour;
+    else doc["valveActivationsPerHour"] = nullptr;
     if (controlFresh) doc["valveOpen"] = c.valveOpen; else doc["valveOpen"] = nullptr;
     if (controlFresh && !snapshot.outputFault) {
       const uint32_t elapsed = now - c.manualValveStartedAt;
@@ -718,6 +720,7 @@ void root() {
           "<tr><th>Raw temperature</th><td id='f1-raw-temperature'></td><td id='f2-raw-temperature'></td></tr>"
           "<tr><th>Temperature target / hysteresis</th><td>--</td><td id='f2-temperature-target'></td></tr>"
           "<tr><th>Valve / mode</th><td id='f1-valve'></td><td id='f2-valve'></td></tr>"
+          "<tr><th>Valve activity / hour</th><td id='f1-valve-activity'></td><td id='f2-valve-activity'></td></tr>"
           "<tr><th>Heater</th><td>--</td><td id='f2-heater'></td></tr>"
           "<tr><th>Calibration</th><td id='f1-calibration'></td><td id='f2-calibration'></td></tr>"
           "</tbody></table>"
@@ -752,6 +755,9 @@ function renderChannel(name, channel) {
     (Number.isFinite(channel.temperatureAgeMs) ? channel.temperatureAgeMs + ' ms' : '--'));
   setText(name + '-raw-temperature', fmt(channel.rawTemperatureC, 1, 'C'));
   setText(name + '-valve', yesNo(channel.valveOpen) + ' / ' + (channel.valveMode || '--'));
+  setText(name + '-valve-activity',
+    Number.isFinite(channel.valveActivationsPerHour)
+      ? String(Math.max(0, Math.floor(channel.valveActivationsPerHour))) : '--');
   setText(name + '-calibration',
     yesNo(channel.calibrationValid) + '; ' +
     fmt(channel.pressureOffsetVoltage, 3, 'V') + ', ' +
@@ -1167,6 +1173,8 @@ void status() {
     c["pressureOffsetVoltage"] = calibration[i].offsetVoltage;
     c["pressureMaxPsi"] = calibration[i].maxPsi;
     c["temperatureOffsetC"] = calibration[i].temperatureOffset;
+    if (controlFresh) c["valveActivationsPerHour"] = channel.valveActivationsPerHour;
+    else c["valveActivationsPerHour"] = nullptr;
     if (controlFresh) {
       c["valveOpen"] = channel.valveOpen;
       const uint32_t elapsed = now - channel.manualValveStartedAt;

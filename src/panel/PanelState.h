@@ -36,6 +36,7 @@ struct Channel {
   bool temperatureValid = false;
   bool calibrationValid = true;
   bool valveOpen = false;
+  uint32_t valveActivationsPerHour = 0;
   bool manualValveOpen = false;
   uint32_t manualValveStartedAt = 0;
   bool heaterOn = false;
