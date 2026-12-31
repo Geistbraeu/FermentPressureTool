@@ -50,17 +50,43 @@ test('connection announcement and mDNS initialization happen once per ready tran
 });
 
 test('local portal is accessible without HTTP authentication, while writes retain CSRF checks', () => {
-  for (const name of ['root', 'status', 'save', 'saveCalibration', 'saveAdsRate',
+  for (const name of ['root', 'status', 'save', 'saveCalibration', 'saveAdsRate', 'saveTelemetryInterval',
     'handleFirmwareUpdateUpload', 'handleFirmwareUpdateResult']) {
     const handler = blockAfter(source, `void ${name}()`);
     assert.doesNotMatch(handler, /authorized\(|web\.authenticate\(|requestAuthentication\(/);
   }
-  for (const name of ['save', 'saveCalibration', 'saveAdsRate', 'handleFirmwareUpdateUpload',
+  for (const name of ['save', 'saveCalibration', 'saveAdsRate', 'saveTelemetryInterval', 'handleFirmwareUpdateUpload',
     'handleFirmwareUpdateResult']) {
     assert.match(blockAfter(source, `void ${name}()`), /csrfValid\(\)/);
   }
   assert.match(blockAfter(source, 'void startAccessPoint()'),
     /WiFi\.softAP\(name\.c_str\(\),\s*setupApPassword\.c_str\(\)\)/);
+});
+
+test('telemetry interval is persisted and manual mode changes scheduling for both valves', () => {
+  const root = blockAfter(source, 'void root()');
+  assert.match(root, /action='\/telemetry-interval'/);
+  assert.match(root, /min='1000' max='10000'/);
+  assert.match(root, /String\(telemetryIntervalMs\)/);
+  const save = blockAfter(source, 'void saveTelemetryInterval()');
+  assert.match(save, /Panel::validTelemetryInterval\(intervalMs\)/);
+  assert.match(save, /prefs\.putUInt\("telemetryMs", intervalMs\)/);
+  assert.ok(save.indexOf('if (!saved)') < save.indexOf('telemetryIntervalMs = intervalMs'));
+  assert.doesNotMatch(save, /RestartPanel/);
+  assert.match(blockAfter(source, 'void loadNetwork()'),
+    /getUInt\("telemetryMs", Panel::DEFAULT_TELEMETRY_INTERVAL_MS\)/);
+  assert.match(source, /web\.on\("\/telemetry-interval", HTTP_POST, saveTelemetryInterval\)/);
+  const manual = blockAfter(source, 'uint8_t manualTelemetryMask(');
+  assert.match(manual, /snapshot\.channel\[i\]/);
+  assert.match(manual, /mask \|= 1u << i/);
+  assert.match(manual, /manualValveActive\(channel\.manualValveOpen/);
+  assert.match(manual, /snapshot\.outputFault/);
+  const loop = blockAfter(source, 'void networkLoop()');
+  assert.match(loop, /telemetryDue\(telemetryNow, lastTelemetry, telemetryIntervalMs,\s*manualMask, lastManualTelemetryMask\)/);
+  assert.match(loop, /lastManualTelemetryMask = manualMask/);
+  const connect = blockAfter(source, 'void connectMqtt()');
+  assert.match(connect, /publishTelemetry\(snapshot\)/);
+  assert.match(connect, /lastManualTelemetryMask = manualTelemetryMask\(snapshot, lastTelemetry\)/);
 });
 
 test('portal displays the firmware version from build metadata', () => {
@@ -147,7 +173,7 @@ test('valve activity counter tracks open control samples and is published per fe
   assert.match(activity, /if \(valveOpen\)[\s\S]*\+\+window\.buckets\[window\.currentBucket\][\s\S]*\+\+window\.count/);
   assert.match(controlSource, /updateValveActivity\(valveActivity\[i\], state\.channel\[i\]\.valveOpen/);
   assert.match(controlSource, /uint16_t buckets\[kValveActivityWindowSeconds\]/);
-  assert.match(blockAfter(source, 'void publishTelemetry()'),
+  assert.match(blockAfter(source, 'void publishTelemetry('),
     /doc\["valveActivationsPerHour"\] = c\.valveActivationsPerHour/);
   assert.match(blockAfter(source, 'void status()'),
     /c\["valveActivationsPerHour"\] = channel\.valveActivationsPerHour/);
@@ -157,7 +183,7 @@ test('valve activity counter tracks open control samples and is published per fe
 });
 
 test('chip and cabinet temperatures are sampled and published with validity and age', () => {
-  const telemetry = blockAfter(source, 'void publishTelemetry()');
+  const telemetry = blockAfter(source, 'void publishTelemetry(');
   for (const field of ['chipTemperatureValid', 'chipTemperatureC', 'chipTemperatureAgeMs',
     'cabinetTemperatureValid', 'cabinetTemperatureC', 'cabinetTemperatureAgeMs']) {
     assert.match(telemetry, new RegExp(`doc\\["${field}"\\]`));

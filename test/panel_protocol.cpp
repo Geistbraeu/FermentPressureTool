@@ -16,6 +16,24 @@ static_assert(!Panel::validButtonWindow(1000, 1001, 100, 900), "Future observati
 static_assert(!Panel::validButtonWindow(1000, 995, 15001, 900), "TTL is bounded");
 static_assert(Panel::validButtonWindow(10, 0xfffffff0u, 30, 0xffffff00u),
               "Uptime wrap is handled");
+static_assert(!Panel::validTelemetryInterval(999) && Panel::validTelemetryInterval(1000) &&
+              Panel::validTelemetryInterval(10000) && !Panel::validTelemetryInterval(10001),
+              "Telemetry interval is limited to one through ten seconds");
+static_assert(Panel::telemetryDue(101, 100, 5000, true, false),
+              "Entering manual mode publishes immediately");
+static_assert(Panel::telemetryDue(101, 100, 5000, 3, 1),
+              "Opening the second valve also publishes immediately");
+static_assert(!Panel::telemetryDue(101, 100, 5000, 2, 3),
+              "Closing one of two manual valves keeps the 900 ms interval");
+static_assert(!Panel::telemetryDue(999, 100, 5000, true, true) &&
+              Panel::telemetryDue(1000, 100, 5000, true, true),
+              "Manual telemetry interval is 900 ms");
+static_assert(!Panel::telemetryDue(1000, 100, 5000, false, true) &&
+              Panel::telemetryDue(5100, 100, 5000, false, false),
+              "Automatic mode restores the configured interval");
+static_assert(!Panel::telemetryDue(798, 0xffffff9bu, 5000, true, true) &&
+              Panel::telemetryDue(799, 0xffffff9bu, 5000, true, true),
+              "Telemetry timing handles uptime wrap");
 static_assert(Panel::validPressure(1.0f, 0.035f), "Normal pressure settings are accepted");
 static_assert(!Panel::validPressure(1.721f, 0.035f), "Pressure above the limit is rejected");
 static_assert(!Panel::validPressure(0.04f, 0.04f), "Hysteresis cannot reach the target");

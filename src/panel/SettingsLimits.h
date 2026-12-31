@@ -7,9 +7,15 @@ namespace Panel {
 constexpr float MAX_TEMP_C = 30.0f;
 constexpr float MAX_PRESSURE_BAR = 1.72f;
 constexpr uint16_t DEFAULT_ADS_RATE_SPS = 32;
+constexpr uint32_t DEFAULT_TELEMETRY_INTERVAL_MS = 5000;
+constexpr uint32_t MANUAL_TELEMETRY_INTERVAL_MS = 900;
 constexpr uint8_t MIN_DISPLAY_BRIGHTNESS = 1;
 constexpr uint8_t MAX_DISPLAY_BRIGHTNESS = 255;
 constexpr uint8_t DEFAULT_DISPLAY_BRIGHTNESS = MAX_DISPLAY_BRIGHTNESS;
+
+constexpr bool validTelemetryInterval(uint32_t intervalMs) {
+  return intervalMs >= 1000 && intervalMs <= 10000;
+}
 
 constexpr bool validPressure(float pressure, float hysteresis) {
   return pressure >= 0.04f && pressure <= MAX_PRESSURE_BAR &&

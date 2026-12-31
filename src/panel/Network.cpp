@@ -53,6 +53,8 @@ constexpr uint32_t TIME_SYNC_TIMEOUT_MS = 30000;
 uint32_t lastMqttAttempt = 0;
 uint32_t lastWifiAttempt = 0;
 uint32_t lastTelemetry = 0;
+uint32_t telemetryIntervalMs = Panel::DEFAULT_TELEMETRY_INTERVAL_MS;
+uint8_t lastManualTelemetryMask = 0;
 uint32_t lastFrameSequence = 0;
 bool framePublished = false;
 uint32_t lastButtonSequence = 0;
@@ -236,9 +238,20 @@ void publishActionResult(Panel::CommandKind kind, uint8_t channel,
   publishJson(topic(suffix), doc);
 }
 
-void publishTelemetry() {
-  Panel::Snapshot snapshot;
-  Panel::readSnapshot(snapshot);
+uint8_t manualTelemetryMask(const Panel::Snapshot& snapshot, uint32_t now) {
+  if (!snapshot.updatedAt || now - snapshot.updatedAt > 3000 || snapshot.outputFault)
+    return 0;
+  uint8_t mask = 0;
+  for (uint8_t i = 0; i < 2; ++i) {
+    const auto& channel = snapshot.channel[i];
+    if (FermenterControl::manualValveActive(channel.manualValveOpen, now,
+                                            channel.manualValveStartedAt))
+      mask |= 1u << i;
+  }
+  return mask;
+}
+
+void publishTelemetry(const Panel::Snapshot& snapshot) {
   OledMirror::Status mirror;
   OledMirror::getStatus(mirror);
   const uint32_t now = millis();
@@ -600,6 +613,11 @@ void loadNetwork() {
   const uint8_t storedWifiTxPower = p.getUChar("wifiPower", 11);
   if (validWifiTxPower(storedWifiTxPower)) wifiTxPowerDbm = storedWifiTxPower;
   else Serial.println("[NVS] Invalid Wi-Fi transmit power; using 11 dBm");
+  const uint32_t storedTelemetryInterval =
+      p.getUInt("telemetryMs", Panel::DEFAULT_TELEMETRY_INTERVAL_MS);
+  if (Panel::validTelemetryInterval(storedTelemetryInterval))
+    telemetryIntervalMs = storedTelemetryInterval;
+  else Serial.println("[NVS] Invalid telemetry interval; using 5000 ms");
   p.end();
   if (!configured && ssid.isEmpty()) {
     Preferences old;
@@ -708,6 +726,13 @@ void root() {
   page += "<br>CA certificate PEM<br><textarea name='ca' rows='6' cols='40'>" +
           htmlEscape(caCertificate) + "</textarea>";
   page += "<p><button>Save connection settings</button></p></form>"
+          "<h2>MQTT telemetry</h2><form method='post' action='/telemetry-interval'>";
+  page += input("csrf", csrfToken, "hidden");
+  page += "<p>Interval (1000-10000 ms): <input type='number' name='intervalMs' "
+          "min='1000' max='10000' step='1' required value='" +
+          String(telemetryIntervalMs) +
+          "'></p><p>Manual valve opening temporarily uses 900 ms.</p>"
+          "<p><button>Save telemetry interval</button></p></form>"
           "<h2>Pressure sensor scales</h2><form method='post' action='/calibration'>";
   page += input("csrf", csrfToken, "hidden");
   page += "<p>F1 / Ferminator: " + pressureScaleSelect("f1Scale", calibration[0].maxPsi) +
@@ -931,6 +956,43 @@ bool selectedAdsDataRate(const String& value, uint16_t& rate) {
   else if (value == "860") rate = 860;
   else return false;
   return true;
+}
+
+void saveTelemetryInterval() {
+  if (!csrfValid()) { web.send(403, "text/plain", "Invalid request token"); return; }
+  const String value = web.arg("intervalMs");
+  if (value.isEmpty() || value.length() > 5) {
+    web.send(400, "text/plain", "Invalid telemetry interval");
+    return;
+  }
+  for (size_t i = 0; i < value.length(); ++i) {
+    if (value[i] < '0' || value[i] > '9') {
+      web.send(400, "text/plain", "Invalid telemetry interval");
+      return;
+    }
+  }
+  const uint32_t intervalMs = strtoul(value.c_str(), nullptr, 10);
+  if (!Panel::validTelemetryInterval(intervalMs)) {
+    web.send(400, "text/plain", "Invalid telemetry interval");
+    return;
+  }
+  if (intervalMs == telemetryIntervalMs) {
+    web.send(200, "text/plain", "Telemetry interval unchanged");
+    return;
+  }
+  Preferences prefs;
+  if (!prefs.begin("panelnet", false)) {
+    web.send(500, "text/plain", "Cannot open network settings storage");
+    return;
+  }
+  const bool saved = prefs.putUInt("telemetryMs", intervalMs) == sizeof(intervalMs);
+  prefs.end();
+  if (!saved) {
+    web.send(500, "text/plain", "Telemetry interval save failed");
+    return;
+  }
+  telemetryIntervalMs = intervalMs;
+  web.send(200, "text/plain", "Telemetry interval saved and applied");
 }
 
 void saveAdsRate() {
@@ -1348,7 +1410,11 @@ void connectMqtt() {
   }
   publishReported(0, 0, "current", true);
   publishReported(1, 0, "current", true);
-  publishTelemetry();
+  Panel::Snapshot snapshot;
+  Panel::readSnapshot(snapshot);
+  publishTelemetry(snapshot);
+  lastTelemetry = millis();
+  lastManualTelemetryMask = manualTelemetryMask(snapshot, lastTelemetry);
   faultReportPublished = false;
   faultPublishFailed = false;
   publishFaultsIfChanged();
@@ -1383,6 +1449,7 @@ void startNetwork() {
   web.on("/status", HTTP_GET, status);
   web.on("/save", HTTP_POST, save);
   web.on("/calibration", HTTP_POST, saveCalibration);
+  web.on("/telemetry-interval", HTTP_POST, saveTelemetryInterval);
   web.on("/calibrate-zero", HTTP_POST, calibrateZero);
   web.on("/ads-rate", HTTP_POST, saveAdsRate);
   web.on("/update", HTTP_POST, handleFirmwareUpdateResult, handleFirmwareUpdateUpload);
@@ -1451,10 +1518,16 @@ void networkLoop() {
       publishActionResult(result.kind, result.channel, result.id, result.status);
     else publishReported(result.channel, result.revision, result.status, !strcmp(result.status, "applied"));
   }
-  if (now - lastTelemetry >= 5000) {
-    publishTelemetry();
-    lastTelemetry = now;
+  Snapshot snapshot;
+  readSnapshot(snapshot);
+  const uint32_t telemetryNow = millis();
+  const uint8_t manualMask = manualTelemetryMask(snapshot, telemetryNow);
+  if (telemetryDue(telemetryNow, lastTelemetry, telemetryIntervalMs,
+                   manualMask, lastManualTelemetryMask)) {
+    publishTelemetry(snapshot);
+    lastTelemetry = millis();
   }
+  lastManualTelemetryMask = manualMask;
   publishFrame();
 }
 }

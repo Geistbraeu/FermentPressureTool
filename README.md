@@ -94,7 +94,7 @@ so `platformio run` also builds it.
    `http://<deviceId>.local/` if mDNS is available.
 4. Configure each pressure sensor's scale and zero calibration in the portal,
    then provide valid setpoints through MQTT. The portal also configures the
-   ADS1115 sample rate and Wi-Fi transmit power.
+   ADS1115 sample rate, Wi-Fi transmit power and MQTT telemetry interval.
 
 The portal and `/status` show measurements, setpoints, output states and
 faults. Setpoints and actuator commands are not edited locally. The clock is
@@ -128,6 +128,11 @@ bar, temperature in °C and time in milliseconds.
 | `f1/display`, `f2/display` and `/result` | Display brightness and on/off state |
 | `f1/power`, `f1/power/result` | Explicit Ferminator power cycle and result |
 | `f1/oled` | Captured Ferminator OLED frame and metadata |
+
+Telemetry for both fermenters is sent on connection and at the portal's
+configured interval of 1–10 seconds (default: 5 seconds). Opening either valve
+manually sends telemetry immediately and then every 900 ms; the configured
+interval resumes once both valves return to automatic mode.
 
 The device subscribes with QoS 1 and publishes with QoS 0. Desired setpoints
 are retained; one-shot commands must not be retained or retried automatically.
