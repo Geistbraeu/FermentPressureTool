@@ -231,7 +231,8 @@ void publishActionResult(Panel::CommandKind kind, uint8_t channel,
   doc["bootId"] = bootId;
   doc["id"] = id;
   doc["status"] = status;
-  const char* suffix = kind == Panel::CommandKind::RestartPower ? "f1/power/result"
+  const char* suffix = kind == Panel::CommandKind::RestartPanel ? "device/restart/result"
+                       : kind == Panel::CommandKind::RestartPower ? "f1/power/result"
                        : kind == Panel::CommandKind::DisplaySettings
                            ? (channel ? "f1/display/result" : "f2/display/result")
                            : channel ? "f2/valve/result" : "f1/valve/result";
@@ -555,6 +556,8 @@ void mqttMessage(char* name, byte* payload, unsigned int length) {
   else if (topic("f1/valve") == name) handleAction(Panel::CommandKind::Valve, 0, obj);
   else if (topic("f2/valve") == name) handleAction(Panel::CommandKind::Valve, 1, obj);
   else if (topic("f1/power") == name) handleAction(Panel::CommandKind::RestartPower, 0, obj);
+  else if (topic("device/restart") == name)
+    handleAction(Panel::CommandKind::RestartPanel, 0, obj);
   else if (topic("f1/display") == name) handleDisplay(1, obj);
   else if (topic("f2/display") == name) handleDisplay(0, obj);
 }
@@ -775,6 +778,15 @@ void root() {
           "<span id='ferminator-power'></span>; power cycle: <span id='power-cycle'></span></p>"
           "<p>Displays: I2C/F2 <span id='display1'></span>; SPI/F1 <span id='display2'></span>; "
           "device uptime: <span id='uptime'></span></p>"
+          "<h2>Device restart</h2>"
+          "<button type='button' id='device-restart-open'>Restart controller</button>"
+          "<dialog id='device-restart-dialog'><p>Restart the ESP32 controller? Output control will pause briefly.</p>"
+          "<p id='device-restart-dialog-status' role='status'></p>"
+          "<form id='device-restart-form' method='post' action='/restart-device'>" +
+          input("csrf", csrfToken, "hidden") +
+          "<button type='submit'>Confirm restart</button> "
+          "<button type='button' id='device-restart-cancel'>Cancel</button></form></dialog>"
+          "<p id='device-restart-status' role='status'></p>"
           "<h2>Firmware update</h2>"
           "<form id='firmware-update-form' method='post' enctype='multipart/form-data' action='/update?csrf=" +
           csrfToken + "'>" + input("csrf", csrfToken, "hidden") +
@@ -913,6 +925,41 @@ zeroCalibrationYes.addEventListener('click', async () => {
     zeroCalibrationNo.disabled = false;
   }
 });
+const deviceRestartDialog = document.getElementById('device-restart-dialog');
+const deviceRestartDialogStatus = document.getElementById('device-restart-dialog-status');
+const deviceRestartForm = document.getElementById('device-restart-form');
+const deviceRestartOpen = document.getElementById('device-restart-open');
+const deviceRestartCancel = document.getElementById('device-restart-cancel');
+const deviceRestartStatus = document.getElementById('device-restart-status');
+deviceRestartOpen.addEventListener('click', () => {
+  deviceRestartDialogStatus.textContent = '';
+  deviceRestartDialog.showModal();
+});
+deviceRestartCancel.addEventListener('click', () => deviceRestartDialog.close());
+deviceRestartForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const submit = deviceRestartForm.querySelector('button[type="submit"]');
+  submit.disabled = true;
+  deviceRestartDialogStatus.textContent = 'Scheduling restart...';
+  try {
+    const response = await fetch(deviceRestartForm.action, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        csrf: deviceRestartForm.querySelector('input[name="csrf"]').value
+      }),
+      cache: 'no-store'
+    });
+    const message = await response.text();
+    if (!response.ok) throw new Error(message || 'Restart request failed.');
+    deviceRestartStatus.textContent = message;
+    deviceRestartOpen.disabled = true;
+    deviceRestartDialog.close();
+  } catch (error) {
+    deviceRestartDialogStatus.textContent = error.message || 'Restart request failed.';
+    submit.disabled = false;
+  }
+});
 const firmwareForm = document.getElementById('firmware-update-form');
 firmwareForm.addEventListener('submit', async event => {
   event.preventDefault();
@@ -993,6 +1040,17 @@ void saveTelemetryInterval() {
   }
   telemetryIntervalMs = intervalMs;
   web.send(200, "text/plain", "Telemetry interval saved and applied");
+}
+
+void restartDevice() {
+  if (!csrfValid()) { web.send(403, "text/plain", "Invalid request token"); return; }
+  Panel::Command command{};
+  command.kind = Panel::CommandKind::RestartPanel;
+  if (xQueueSend(Panel::commands, &command, 0) != pdTRUE) {
+    web.send(503, "text/plain", "Restart could not be scheduled");
+    return;
+  }
+  web.send(202, "text/plain", "Controller restart scheduled; connection will be lost");
 }
 
 void saveAdsRate() {
@@ -1401,6 +1459,7 @@ void connectMqtt() {
       !mqtt.subscribe(topic("f1/valve").c_str(), 1) ||
       !mqtt.subscribe(topic("f2/valve").c_str(), 1) ||
       !mqtt.subscribe(topic("f1/power").c_str(), 1) ||
+      !mqtt.subscribe(topic("device/restart").c_str(), 1) ||
       !mqtt.subscribe(topic("f1/display").c_str(), 1) ||
       !mqtt.subscribe(topic("f2/display").c_str(), 1) ||
       !mqtt.publish(will.c_str(), "online", true)) {
@@ -1450,6 +1509,7 @@ void startNetwork() {
   web.on("/save", HTTP_POST, save);
   web.on("/calibration", HTTP_POST, saveCalibration);
   web.on("/telemetry-interval", HTTP_POST, saveTelemetryInterval);
+  web.on("/restart-device", HTTP_POST, restartDevice);
   web.on("/calibrate-zero", HTTP_POST, calibrateZero);
   web.on("/ads-rate", HTTP_POST, saveAdsRate);
   web.on("/update", HTTP_POST, handleFirmwareUpdateResult, handleFirmwareUpdateUpload);
@@ -1514,6 +1574,7 @@ void networkLoop() {
   while (xQueueReceive(results, &result, 0) == pdTRUE) {
     if (result.kind == CommandKind::Button) publishButtonResult(result.id, result.status);
     else if (result.kind == CommandKind::Valve || result.kind == CommandKind::RestartPower ||
+             result.kind == CommandKind::RestartPanel ||
              result.kind == CommandKind::DisplaySettings)
       publishActionResult(result.kind, result.channel, result.id, result.status);
     else publishReported(result.channel, result.revision, result.status, !strcmp(result.status, "applied"));

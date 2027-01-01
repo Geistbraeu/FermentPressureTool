@@ -616,8 +616,19 @@ void controlTask(void*) {
           Serial.println("[CTRL] Ferminator power cycle started");
         }
       } else if (command.kind == CommandKind::RestartPanel) {
-        panelRestartPending = true;
-        panelRestartAt = millis();
+        if (!command.id[0]) {
+          panelRestartPending = true;
+          panelRestartAt = now;
+        } else if (!FermenterControl::fresh(true, now, command.enqueuedAt, command.ttlMs) ||
+                   !FermenterControl::fresh(true, now, command.observedUptimeMs, command.ttlMs)) {
+          result(command, "expired");
+        } else if (panelRestartPending || powerCycling) {
+          result(command, "busy");
+        } else {
+          panelRestartPending = true;
+          panelRestartAt = now;
+          result(command, "scheduled");
+        }
       } else {
         if (command.button > 3) result(command, "invalid");
         else if (!command.ttlMs || command.ttlMs > 15000 ||

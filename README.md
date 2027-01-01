@@ -129,6 +129,7 @@ bar, temperature in °C and time in milliseconds.
 | `f1/valve`, `f2/valve` and `/result` | Manual valve opening or return to automatic control |
 | `f1/display`, `f2/display` and `/result` | Display brightness and on/off state |
 | `f1/power`, `f1/power/result` | Explicit Ferminator power cycle and result |
+| `device/restart`, `device/restart/result` | Confirmed controller reboot command |
 | `f1/oled` | Captured Ferminator OLED frame and metadata |
 
 Telemetry for both fermenters is sent on connection and at the portal's

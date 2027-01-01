@@ -130,6 +130,7 @@ platformio device monitor -e esp32-s3-panel
 | `f1/valve`, `f2/valve` и `/result` | Ручное открытие клапана или возврат в автоматику |
 | `f1/display`, `f2/display` и `/result` | Яркость и включение дисплея |
 | `f1/power`, `f1/power/result` | Явный перезапуск питания Ferminator и результат |
+| `device/restart`, `device/restart/result` | Подтверждённая команда перезагрузки контроллера |
 | `f1/oled` | Кадр штатного OLED Ferminator с метаданными |
 
 Телеметрия обоих ферментеров отправляется при подключении и с настроенным в

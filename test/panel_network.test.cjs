@@ -63,6 +63,33 @@ test('local portal is accessible without HTTP authentication, while writes retai
     /WiFi\.softAP\(name\.c_str\(\),\s*setupApPassword\.c_str\(\)\)/);
 });
 
+test('portal restart requires confirmation and a CSRF-protected POST', () => {
+  const root = blockAfter(source, 'void root()');
+  assert.match(root, /id='device-restart-open'/);
+  assert.match(root, /<dialog id='device-restart-dialog'/);
+  assert.match(root, /id='device-restart-cancel'/);
+  assert.match(root, /deviceRestartDialog\.showModal\(\)/);
+  assert.match(root, /new URLSearchParams\(\{[\s\S]*?csrf: deviceRestartForm\.querySelector/);
+
+  const handler = blockAfter(source, 'void restartDevice()');
+  assert.match(handler, /csrfValid\(\)/);
+  assert.match(handler, /CommandKind::RestartPanel/);
+  assert.match(handler, /xQueueSend\(Panel::commands/);
+  assert.match(source, /web\.on\("\/restart-device", HTTP_POST, restartDevice\)/);
+});
+
+test('MQTT device restart requires confirmation and reports its scheduled result', () => {
+  const action = blockAfter(source, 'void handleAction(');
+  assert.match(action, /action, "restart"[\s\S]*?obj\["confirm"\]\.is<bool>\(\)[\s\S]*?obj\["confirm"\]\.as<bool>\(\)/);
+  assert.match(source, /topic\("device\/restart"\) == name[\s\S]*?handleAction\(Panel::CommandKind::RestartPanel/);
+  assert.match(blockAfter(source, 'void connectMqtt()'), /subscribe\(topic\("device\/restart"\)/);
+  assert.match(source, /"device\/restart\/result"/);
+  const restart = blockAfter(controlSource, 'command.kind == CommandKind::RestartPanel');
+  assert.match(restart, /result\(command, "expired"\)/);
+  assert.match(restart, /result\(command, "busy"\)/);
+  assert.match(restart, /result\(command, "scheduled"\)/);
+});
+
 test('telemetry interval is persisted and manual mode changes scheduling for both valves', () => {
   const root = blockAfter(source, 'void root()');
   assert.match(root, /action='\/telemetry-interval'/);
