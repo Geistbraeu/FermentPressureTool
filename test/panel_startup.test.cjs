@@ -52,6 +52,19 @@ test('PCF startup failures continue with outputs disarmed and display a fault', 
   assert.match(display, /"PCF ERROR"/);
 });
 
+test('PCF recovery is retried while disarmed and outputs are re-armed after return', () => {
+  const start = control.indexOf('if (now - lastOutputCheck >= 500)');
+  const end = control.indexOf('state.pcfFault = pcfFaultLatched;', start);
+  assert.ok(start >= 0 && end > start);
+  const recovery = control.slice(start, end);
+  assert.match(recovery, /if \(outputs\.armed\(\)\)/);
+  assert.match(recovery, /else if \(outputRecoveryAllowed && !panelRestartPending\)/);
+  assert.match(recovery, /outputs\.initialize\(\) && outputs\.arm\(\)/);
+  assert.match(recovery, /state\.outputFault = false/);
+  assert.match(recovery, /state\.controlStartup = ControlStartupStatus::Running/);
+  assert.match(control, /outputRecoveryAllowed = false/);
+});
+
 test('ADS communication failures invalidate both pressures without disarming other outputs', () => {
   const start = control.indexOf('const bool previousAdsFault = state.adsFault;');
   const end = control.indexOf('if (now - tempStarted >= 800)', start);

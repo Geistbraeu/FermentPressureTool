@@ -137,6 +137,7 @@ bool writeMask(void*, uint8_t mask) {
         return false;
       },
       []() { vTaskDelay(pdMS_TO_TICKS(10)); });
+  if (written) pcfFaultLatched = false;
   if (written && failures)
     Serial.printf("[CTRL] PCF8574 write recovered after %u failed attempt(s)\n",
                   static_cast<unsigned>(failures));
@@ -450,6 +451,7 @@ void controlTask(void*) {
   bool buttonReleasedBefore = false;
   bool powerCycling = false;
   bool panelRestartPending = false;
+  bool outputRecoveryAllowed = true;
   uint32_t panelRestartAt = 0;
   uint32_t powerOffAt = 0;
   uint32_t buttonAt = 0;
@@ -463,6 +465,7 @@ void controlTask(void*) {
       Serial.println("[CTRL] Watchdog reset failed; outputs disabled");
       outputs.disarm();
       state.outputFault = true;
+      outputRecoveryAllowed = false;
     }
     if (!outputs.armed() && state.controlStartup != ControlStartupStatus::Running &&
         now - lastStartupFaultLog >= 10000) {
@@ -750,11 +753,23 @@ void controlTask(void*) {
     if (actualHeat != c2.heaterOn) heaterChangedAt = now;
     c2.heaterOn = actualHeat;
 
-    if (outputs.armed() && now - lastOutputCheck >= 500) {
-      if (!writeMask(nullptr, outputs.mask())) {
-        outputs.disarm();
-        state.outputFault = true;
-        Serial.println("[CTRL] PCF8574 unavailable; outputs disabled");
+    if (now - lastOutputCheck >= 500) {
+      if (outputs.armed()) {
+        if (!writeMask(nullptr, outputs.mask())) {
+          outputs.disarm();
+          state.outputFault = true;
+          Serial.println("[CTRL] PCF8574 unavailable; outputs disabled");
+        }
+      } else if (outputRecoveryAllowed && !panelRestartPending) {
+        if (outputs.initialize() && outputs.arm()) {
+          state.outputFault = false;
+          state.controlStartup = ControlStartupStatus::Running;
+          state.controlStartupError = 0;
+          state.ferminatorPowerOn = true;
+          Serial.println("[CTRL] PCF8574 recovered; outputs re-armed");
+        } else {
+          outputs.disarm();
+        }
       }
       lastOutputCheck = now;
     }
