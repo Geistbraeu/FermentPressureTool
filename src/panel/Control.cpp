@@ -116,7 +116,7 @@ Adafruit_SH1107 oled2(PanelDisplay::WIDTH, PanelDisplay::HEIGHT, PanelHardwareCo
 
 int32_t lastPcfWriteError = 0;
 bool pcfFaultLatched = false;
-bool writeMask(void*, uint8_t mask) {
+bool writeMaskOnce(uint8_t mask) {
   Wire.beginTransmission(PanelHardwareConfig::PCF8574_ADDRESS);
   if (Wire.write(mask) != 1) {
     Wire.endTransmission();
@@ -127,6 +127,20 @@ bool writeMask(void*, uint8_t mask) {
   lastPcfWriteError = Wire.endTransmission();
   if (lastPcfWriteError != 0) pcfFaultLatched = true;
   return lastPcfWriteError == 0;
+}
+bool writeMask(void*, uint8_t mask) {
+  uint8_t failures = 0;
+  const bool written = retryOutputWrite(
+      [&]() {
+        if (writeMaskOnce(mask)) return true;
+        ++failures;
+        return false;
+      },
+      []() { vTaskDelay(pdMS_TO_TICKS(10)); });
+  if (written && failures)
+    Serial.printf("[CTRL] PCF8574 write recovered after %u failed attempt(s)\n",
+                  static_cast<unsigned>(failures));
+  return written;
 }
 void disableOutputs(void*) { digitalWrite(PanelHardwareConfig::OUTPUT_ENABLE_PIN, LOW); }
 bool enableOutputs(void*) {
@@ -723,7 +737,9 @@ void controlTask(void*) {
       c.valveOpen = outputs.armed() && desired;
     }
     Channel& c2 = state.channel[1];
-    const bool safeTemp = safeHeaterTemperature(c2.temperatureValid, c2.rawTemperatureC,
+    const bool usableTemp = FermenterControl::heaterMeasurementValid(
+        c2.temperatureValid, c2.heaterOn, now, c2.temperatureAt);
+    const bool safeTemp = safeHeaterTemperature(usableTemp, c2.rawTemperatureC,
                                                c2.temperatureC);
     const bool heat = FermenterControl::heater(c2.settings.enabled && c2.calibrationValid,
         safeTemp, c2.heaterOn,

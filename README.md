@@ -62,7 +62,9 @@ wiring, electrical constraints, output-enable circuit and acceptance checks.
 - Normally closed solenoids cannot relieve pressure when unpowered: fit an
   independent mechanical pressure relief valve to **each** vessel. Protect
   the F2 heater with an independent normally closed thermal cutoff.
-- Invalid or stale F2 temperature disables heating. Detected invalid pressure
+- After an F2 sensor error, an already running heater continues for at most
+  2 seconds after the last valid measurement; it cannot start without one.
+  Stale readings or a temperature of 30 °C disable heating. Detected invalid pressure
   disables automatic control of the affected valve; not every sensor fault
   can be detected. A manual MQTT command can open a valve for 10 seconds even
   with an invalid pressure reading or automatic control disabled.

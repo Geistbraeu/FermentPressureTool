@@ -8,6 +8,15 @@ constexpr uint8_t outputMask(uint8_t mask, uint8_t channel, bool active) {
                 : static_cast<uint8_t>(mask | (1u << channel));
 }
 
+template <typename Write, typename Wait>
+bool retryOutputWrite(Write write, Wait wait) {
+  for (uint8_t attempt = 0; attempt < 3; ++attempt) {
+    if (write()) return true;
+    if (attempt < 2) wait();
+  }
+  return false;
+}
+
 // The caller must serialize every operation, including access to the I2C bus.
 class OutputExpander {
 public:

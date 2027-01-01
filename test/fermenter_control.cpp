@@ -1,4 +1,5 @@
 #include "device/FermenterControl.h"
+#include "panel/SettingsLimits.h"
 
 using namespace FermenterControl;
 
@@ -39,6 +40,45 @@ static_assert(heater(true, true, true, 20.0f, 20.0f, 0.5f, false),
               "Normal switching respects the minimum interval");
 static_assert(!heater(true, false, true, 18.0f, 20.0f, 0.5f, false),
               "A sensor fault turns heating off immediately");
+static_assert(heaterMeasurementValid(false, true, 2999, 1000),
+              "A running heater tolerates a brief failed reading");
+static_assert(heaterMeasurementValid(false, true, 3000, 1000),
+              "The last good temperature is usable for two seconds");
+static_assert(!heaterMeasurementValid(false, true, 3001, 1000),
+              "Repeated failures expire two seconds after the last good reading");
+static_assert(!heaterMeasurementValid(false, false, 1001, 1000),
+              "An invalid reading cannot start the heater");
+static_assert(heaterMeasurementValid(true, false, 3001, 3001),
+              "A recovered sensor can start the heater normally");
+static_assert(heaterMeasurementValid(false, true, 1899, 0xffffff9bu),
+              "The heater grace period survives timer wrap");
+static_assert(!heaterMeasurementValid(false, true, 1900, 0xffffff9bu),
+              "The heater grace period expires across timer wrap");
+static_assert(heater(true,
+                     Panel::safeHeaterTemperature(
+                         heaterMeasurementValid(false, true, 2500, 1000), 18.0f, 18.0f),
+                     true, 18.0f, 20.0f, 0.5f, false),
+              "A failed reading preserves an active heater during the grace period");
+static_assert(!heater(true,
+                      Panel::safeHeaterTemperature(
+                          heaterMeasurementValid(false, true, 3001, 1000), 18.0f, 18.0f),
+                      true, 18.0f, 20.0f, 0.5f, false),
+              "An expired reading stops the heater even during its switching interval");
+static_assert(!heater(true,
+                      Panel::safeHeaterTemperature(
+                          heaterMeasurementValid(true, true, 1000, 1000), 30.0f, 29.0f),
+                      true, 29.0f, 30.0f, 0.5f, false),
+              "Raw overtemperature stops the heater immediately");
+static_assert(!heater(true,
+                      Panel::safeHeaterTemperature(
+                          heaterMeasurementValid(true, true, 1000, 1000), 29.0f, 30.0f),
+                      true, 30.0f, 30.0f, 0.5f, false),
+              "Adjusted overtemperature stops the heater immediately");
+static_assert(!heater(false,
+                      Panel::safeHeaterTemperature(
+                          heaterMeasurementValid(false, true, 1001, 1000), 18.0f, 18.0f),
+                      true, 18.0f, 20.0f, 0.5f, false),
+              "Disabling control stops the heater despite the grace period");
 static_assert(fresh(true, 5, 0xfffffff0u, 21),
               "Measurement age must survive timer wrap");
 static_assert(!fresh(true, 6, 0xfffffff0u, 21),
